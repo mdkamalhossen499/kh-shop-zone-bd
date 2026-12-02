@@ -30,6 +30,8 @@ import {
   Loader2,
   CheckCircle2,
   Database,
+  Palette,
+  Star,
 } from 'lucide-react';
 import {
   AdSlotConfig,
@@ -38,6 +40,7 @@ import {
   OrderStatus,
   PaymentMethodConfig,
   Product,
+  ProductVariant,
   ShopSettings,
   StoreBackupPayload,
 } from '../types/store';
@@ -137,11 +140,13 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     price: 0,
     oldPrice: undefined,
     image: '',
+    variants: [],
     description: '',
     inStock: true,
     label: '',
     sizes: [],
   });
+  const [isUploadingVariants, setIsUploadingVariants] = useState(false);
   const [customSizesText, setCustomSizesText] = useState('');
   const [showProductForm, setShowProductForm] = useState(false);
 
@@ -308,6 +313,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       price: 0,
       oldPrice: undefined,
       image: '',
+      variants: [{ id: `var-${Date.now()}-1`, label: '', image: '' }],
       description: '',
       inStock: true,
       label: '',
@@ -320,12 +326,19 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   const handleStartEditProduct = (p: Product) => {
     setEditingProductId(p.id);
     const existingSizes = p.sizes || [];
+    const existingVariants: ProductVariant[] =
+      p.variants && p.variants.length > 0
+        ? p.variants.map((v) => ({ ...v }))
+        : p.image
+        ? [{ id: `var-${Date.now()}-1`, label: '', image: p.image }]
+        : [{ id: `var-${Date.now()}-1`, label: '', image: '' }];
     setProductForm({
       name: p.name,
       category: p.category,
       price: p.price,
       oldPrice: p.oldPrice,
-      image: p.image,
+      image: p.image || existingVariants[0]?.image || '',
+      variants: existingVariants,
       description: p.description,
       inStock: p.inStock,
       label: p.label || '',
@@ -333,6 +346,108 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     });
     setCustomSizesText(existingSizes.join(', '));
     setShowProductForm(true);
+  };
+
+  const syncVariantsToProductForm = (nextVariants: ProductVariant[]) => {
+    const firstValidImage = nextVariants.find((v) => v.image.trim())?.image.trim() || '';
+    setProductForm((prev) => ({
+      ...prev,
+      variants: nextVariants,
+      image: firstValidImage,
+    }));
+  };
+
+  const handleAddVariantSlot = () => {
+    const current = productForm.variants || [];
+    if (current.length >= 10) {
+      onNotify('একটি প্রোডাক্টে সর্বোচ্চ ১০টি কালার/ডিজাইন ছবি যোগ করা যাবে');
+      return;
+    }
+    const next: ProductVariant[] = [
+      ...current,
+      {
+        id: `var-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        label: '',
+        image: '',
+      },
+    ];
+    syncVariantsToProductForm(next);
+  };
+
+  const handleUpdateVariantField = (
+    variantId: string,
+    patch: Partial<ProductVariant>
+  ) => {
+    const current = productForm.variants || [];
+    const next = current.map((v) => (v.id === variantId ? { ...v, ...patch } : v));
+    syncVariantsToProductForm(next);
+  };
+
+  const handleRemoveVariant = (variantId: string) => {
+    const current = productForm.variants || [];
+    const next = current.filter((v) => v.id !== variantId);
+    syncVariantsToProductForm(next);
+  };
+
+  const handleSetPrimaryVariant = (variantId: string) => {
+    const current = productForm.variants || [];
+    const target = current.find((v) => v.id === variantId);
+    if (!target) return;
+    const reordered = [target, ...current.filter((v) => v.id !== variantId)];
+    syncVariantsToProductForm(reordered);
+    onNotify('এই ছবিটি মূল কভার ছবি হিসেবে সেট হয়েছে');
+  };
+
+  const handleBulkVariantUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    const current = [...(productForm.variants || [])];
+    const imageFiles = files.filter((f) => f.type.startsWith('image/'));
+    if (imageFiles.length === 0) {
+      onNotify('শুধুমাত্র ইমেজ ফাইল (JPG, PNG, WEBP) আপলোড করুন');
+      return;
+    }
+
+    setIsUploadingVariants(true);
+    try {
+      const filledExisting = current.filter((v) => v.image.trim().length > 0);
+      const remainingSlots = Math.max(0, 10 - filledExisting.length);
+      const batchFiles = imageFiles.slice(0, remainingSlots);
+
+      if (batchFiles.length === 0) {
+        onNotify('সর্বোচ্চ ১০টি ছবি ইতিমধ্যে যোগ করা হয়েছে');
+        return;
+      }
+
+      const estimatedTotal = filledExisting.length + batchFiles.length;
+      const perImageLimit = estimatedTotal > 3 ? 110000 : estimatedTotal > 1 ? 180000 : 320000;
+      const targetDim = estimatedTotal > 2 ? 760 : 960;
+
+      const uploaded: ProductVariant[] = [];
+      for (let i = 0; i < batchFiles.length; i++) {
+        const dataUrl = await compressImageToDataUrl(
+          batchFiles[i],
+          targetDim,
+          0.82,
+          perImageLimit
+        );
+        uploaded.push({
+          id: `var-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 5)}`,
+          label: '',
+          image: dataUrl,
+        });
+      }
+
+      const nextList = [...filledExisting, ...uploaded];
+      syncVariantsToProductForm(nextList);
+      onNotify(`${uploaded.length}টি কালার/ডিজাইন ছবি যুক্ত হয়েছে — চাইলে নাম লিখে সেভ করুন`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'ছবিগুলো প্রসেস করতে সমস্যা হয়েছে');
+    } finally {
+      setIsUploadingVariants(false);
+    }
   };
 
   const toggleProductSize = (size: string) => {
@@ -364,15 +479,31 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       updateCategories([...draftCategories, productForm.category]);
     }
 
+    const cleanVariants = (productForm.variants || [])
+      .map((v, idx) => ({
+        id: v.id || `var-${idx + 1}`,
+        label: v.label.trim(),
+        image: v.image.trim(),
+      }))
+      .filter((v) => v.image.length > 0)
+      .slice(0, 10);
+
+    const coverImage = cleanVariants[0]?.image || productForm.image.trim();
+    const preparedProduct: Omit<Product, 'id'> = {
+      ...productForm,
+      image: coverImage,
+      variants: cleanVariants,
+    };
+
     if (editingProductId) {
       const updated = draftProducts.map((p) =>
-        p.id === editingProductId ? { ...productForm, id: editingProductId } : p
+        p.id === editingProductId ? { ...preparedProduct, id: editingProductId } : p
       );
       updateProducts(updated);
       onNotify('প্রোডাক্ট ড্রাফটে আপডেট হয়েছে — লাইভ করতে "পরিবর্তন সেভ করুন" চাপুন');
     } else {
       const newProduct: Product = {
-        ...productForm,
+        ...preparedProduct,
         id: `prod-${Date.now()}`,
       };
       updateProducts([newProduct, ...draftProducts]);
@@ -1482,64 +1613,167 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                     />
                   </div>
 
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      পণ্যের ছবি (URL অথবা ফাইল আপলোড)
-                    </label>
-                    <div className="flex flex-col sm:flex-row gap-2">
-                      <input
-                        type="text"
-                        value={productForm.image}
-                        onChange={(e) =>
-                          setProductForm({ ...productForm, image: e.target.value })
-                        }
-                        placeholder="ছবির URL দিন অথবা ডানদিক থেকে আপলোড করুন"
-                        className="flex-1 h-10 px-3 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none"
-                      />
-                      <label className="h-10 px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-200 inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0">
-                        <ImagePlus className="w-4 h-4" />
-                        <span>ছবি আপলোড</span>
-                        <input
-                          type="file"
-                          accept="image/*"
-                          className="hidden"
-                          onChange={(e) =>
-                            handleImageUpload(
-                              e,
-                              (image) => setProductForm((prev) => ({ ...prev, image })),
-                              { maxDimension: 960, quality: 0.84, maxDataUrlLength: 380000 }
-                            )
-                          }
-                        />
-                      </label>
-                    </div>
-                    {productForm.image && (
-                      <div className="mt-2.5 flex flex-col sm:flex-row sm:items-center gap-3 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60">
-                        <div className="w-28 aspect-[4/3] rounded-lg overflow-hidden bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shrink-0">
-                          <SafeProductImage
-                            src={productForm.image}
-                            alt={productForm.name || 'প্রোডাক্ট প্রিভিউ'}
-                            fit="contain"
-                            fallbackIconSize="sm"
-                            imgClassName="p-1"
-                          />
+                  {/* Multi-Color / Multi-Design Variant Gallery Manager */}
+                  <div className="p-3.5 sm:p-4 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-white">
+                          <Palette className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+                          <span>
+                            পণ্যের ছবি ও কালার / ডিজাইন ভ্যারিয়েন্ট ({(productForm.variants || []).filter((v) => v.image.trim()).length}/১০)
+                          </span>
                         </div>
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <p className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
-                            লাইভ ছবির প্রিভিউ (কার্ডে সম্পূর্ণ ছবি দেখা যাবে)
-                          </p>
-                          {isDataUrlTruncated(productForm.image) ? (
-                            <p className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 rounded-lg px-2.5 py-1.5">
-                              সতর্কতা: এই ছবিটি আগে আংশিক সেভ হয়েছিল। সম্পূর্ণ ছবি দেখাতে অনুগ্রহ করে ডানদিকের &quot;ছবি আপলোড&quot; বাটন থেকে ছবিটি পুনরায় আপলোড করে সেভ করুন।
-                            </p>
-                          ) : (
-                            <p className="text-[11px] text-emerald-700 dark:text-emerald-400">
-                              ছবির ফাইলটি সম্পূর্ণ ও সঠিক সাইজে আছে।
-                            </p>
-                          )}
-                        </div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          প্রথম (মূল কভার) ছবিটি হোমপেজ কার্ডে দেখাবে; বাকি সব ছবি কাস্টমার বিস্তারিত মডালে দেখতে ও একসাথে সিলেক্ট করতে পারবেন।
+                        </p>
                       </div>
-                    )}
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label className="h-9 px-3 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0">
+                          {isUploadingVariants ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <ImagePlus className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            {isUploadingVariants ? 'আপলোড হচ্ছে...' : 'একাধিক ছবি আপলোড'}
+                          </span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            multiple
+                            disabled={isUploadingVariants}
+                            className="hidden"
+                            onChange={handleBulkVariantUpload}
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          onClick={handleAddVariantSlot}
+                          className="h-9 px-3 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>আরও একটি স্লট</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-2.5">
+                      {(productForm.variants || []).map((variant, idx) => {
+                        const isPrimary = idx === 0;
+                        const variantCount = (productForm.variants || []).length;
+                        const slotBudget = variantCount > 3 ? 110000 : variantCount > 1 ? 180000 : 320000;
+                        const slotDim = variantCount > 2 ? 760 : 960;
+
+                        return (
+                          <div
+                            key={variant.id}
+                            className={`p-3 rounded-xl border bg-white dark:bg-slate-900 space-y-2.5 ${
+                              isPrimary
+                                ? 'border-teal-600/50 dark:border-teal-500/60'
+                                : 'border-slate-200 dark:border-slate-700'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-slate-200">
+                                <span>ছবি / ভ্যারিয়েন্ট #{idx + 1}</span>
+                                {isPrimary && (
+                                  <span className="inline-flex items-center gap-1 text-[11px] text-teal-700 dark:text-teal-400 font-semibold">
+                                    <Star className="w-3 h-3 fill-current" />
+                                    <span>মূল কভার ছবি</span>
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-1.5">
+                                {!isPrimary && variant.image.trim() && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSetPrimaryVariant(variant.id)}
+                                    className="px-2.5 py-1 rounded-lg border border-teal-700/30 dark:border-teal-600/40 bg-teal-50 dark:bg-teal-950/60 hover:bg-teal-100 text-teal-800 dark:text-teal-300 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Star className="w-3 h-3" />
+                                    <span>মূল ছবি করুন</span>
+                                  </button>
+                                )}
+                                {(productForm.variants || []).length > 1 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemoveVariant(variant.id)}
+                                    aria-label={`ভ্যারিয়েন্ট ${idx + 1} মুছুন`}
+                                    className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/60 cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex flex-col sm:flex-row gap-3 items-start">
+                              <div className="w-24 aspect-[4/3] rounded-lg overflow-hidden bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shrink-0">
+                                <SafeProductImage
+                                  src={variant.image}
+                                  alt={variant.label || `ভ্যারিয়েন্ট ${idx + 1}`}
+                                  fit="contain"
+                                  fallbackIconSize="sm"
+                                  imgClassName="p-1"
+                                />
+                              </div>
+
+                              <div className="flex-1 min-w-0 w-full space-y-2">
+                                <input
+                                  type="text"
+                                  value={variant.label}
+                                  onChange={(e) =>
+                                    handleUpdateVariantField(variant.id, { label: e.target.value })
+                                  }
+                                  placeholder="কালার/ডিজাইনের নাম (ঐচ্ছিক — যেমন: লাল, কালো, গোলাপি, ডিজাইন ১)"
+                                  className="w-full h-9 px-3 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none"
+                                />
+
+                                <div className="flex flex-col sm:flex-row gap-2">
+                                  <input
+                                    type="text"
+                                    value={variant.image}
+                                    onChange={(e) =>
+                                      handleUpdateVariantField(variant.id, { image: e.target.value })
+                                    }
+                                    placeholder="ছবির URL দিন অথবা ডানদিক থেকে আপলোড করুন"
+                                    className="flex-1 h-9 px-3 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none"
+                                  />
+                                  <label className="h-9 px-3.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-200 inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0">
+                                    <ImagePlus className="w-3.5 h-3.5" />
+                                    <span>আপলোড</span>
+                                    <input
+                                      type="file"
+                                      accept="image/*"
+                                      className="hidden"
+                                      onChange={(e) =>
+                                        handleImageUpload(
+                                          e,
+                                          (image) => handleUpdateVariantField(variant.id, { image }),
+                                          {
+                                            maxDimension: slotDim,
+                                            quality: 0.82,
+                                            maxDataUrlLength: slotBudget,
+                                          }
+                                        )
+                                      }
+                                    />
+                                  </label>
+                                </div>
+
+                                {variant.image && isDataUrlTruncated(variant.image) && (
+                                  <p className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 rounded-lg px-2.5 py-1">
+                                    সতর্কতা: এই ছবিটি আগে আংশিক সেভ হয়েছিল। অনুগ্রহ করে &quot;আপলোড&quot; বাটন থেকে পুনরায় আপলোড করুন।
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
 
                   <div>
@@ -1618,6 +1852,11 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                         {isDataUrlTruncated(p.image) && (
                           <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 px-1.5 py-0.5 rounded">
                             অসম্পূর্ণ ছবি — পুনরায় আপলোড করুন
+                          </span>
+                        )}
+                        {p.variants && p.variants.length > 1 && (
+                          <span className="text-[10px] font-semibold text-teal-700 dark:text-teal-400">
+                            · {p.variants.length}টি কালার/ডিজাইন
                           </span>
                         )}
                         {p.sizes && p.sizes.length > 0 && (
@@ -2315,6 +2554,9 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                                 </div>
                                 <p className="text-slate-700 dark:text-slate-300 truncate">
                                   {item.quantity}× {item.name}
+                                  {item.selectedVariantLabel
+                                    ? ` [${item.selectedVariantLabel}]`
+                                    : ''}
                                   {item.selectedSize ? ` (${item.selectedSize})` : ''}
                                 </p>
                               </div>

@@ -12,6 +12,12 @@ export type DeliveryZone = 'inside_dhaka' | 'outside_dhaka';
 
 export type CheckoutPaymentMode = 'full_online' | 'advance_delivery' | 'cod';
 
+export interface ProductVariant {
+  id: string;
+  label: string;
+  image: string;
+}
+
 export interface Product {
   id: string;
   name: string;
@@ -19,6 +25,7 @@ export interface Product {
   price: number;
   oldPrice?: number;
   image: string;
+  variants?: ProductVariant[];
   description: string;
   inStock: boolean;
   label?: string;
@@ -29,6 +36,9 @@ export interface CartItem {
   product: Product;
   quantity: number;
   selectedSize?: string;
+  selectedVariantId?: string;
+  selectedVariantLabel?: string;
+  selectedVariantImage?: string;
 }
 
 export interface PaymentMethodConfig {
@@ -130,6 +140,8 @@ export interface Order {
     quantity: number;
     image: string;
     selectedSize?: string;
+    selectedVariantId?: string;
+    selectedVariantLabel?: string;
   }>;
 }
 

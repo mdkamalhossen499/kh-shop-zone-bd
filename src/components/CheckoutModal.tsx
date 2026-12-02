@@ -50,11 +50,21 @@ interface CheckoutModalProps {
   paymentMethods: PaymentMethodConfig[];
   settings: ShopSettings;
   isAdminUnlocked?: boolean;
-  onUpdateQty: (productId: string, selectedSize: string | undefined, delta: number) => void;
-  onRemoveItem: (productId: string, selectedSize: string | undefined) => void;
+  onUpdateQty: (
+    productId: string,
+    selectedSize: string | undefined,
+    selectedVariantId: string | undefined,
+    delta: number
+  ) => void;
+  onRemoveItem: (
+    productId: string,
+    selectedSize: string | undefined,
+    selectedVariantId: string | undefined
+  ) => void;
   onChangeItemSize: (
     productId: string,
     oldSize: string | undefined,
+    selectedVariantId: string | undefined,
     newSize: string
   ) => void;
   onClose: () => void;
@@ -307,8 +317,10 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         name: item.product.name,
         price: item.product.price,
         quantity: item.quantity,
-        image: item.product.image,
+        image: item.selectedVariantImage || item.product.image,
         selectedSize: item.selectedSize,
+        selectedVariantId: item.selectedVariantId,
+        selectedVariantLabel: item.selectedVariantLabel,
       })),
     };
   };
@@ -893,95 +905,126 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   </div>
 
                   <div className="space-y-3 max-h-60 overflow-y-auto pr-1">
-                    {items.map(({ product, quantity, selectedSize }) => (
-                      <div
-                        key={`${product.id}__${selectedSize || ''}`}
-                        className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-700 space-y-2 text-xs"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <div className="w-12 h-12 rounded-lg overflow-hidden bg-slate-50 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 shrink-0">
-                              <SafeProductImage
-                                src={product.image}
-                                alt={product.name}
-                                fit="contain"
-                                fallbackIconSize="sm"
-                                imgClassName="p-0.5"
-                              />
+                    {items.map(
+                      ({
+                        product,
+                        quantity,
+                        selectedSize,
+                        selectedVariantId,
+                        selectedVariantLabel,
+                        selectedVariantImage,
+                      }) => (
+                        <div
+                          key={`${product.id}__${selectedVariantId || ''}__${selectedSize || ''}`}
+                          className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-700 space-y-2 text-xs"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <div className="w-12 h-12 rounded-lg overflow-hidden bg-slate-50 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 shrink-0">
+                                <SafeProductImage
+                                  src={selectedVariantImage || product.image}
+                                  alt={
+                                    selectedVariantLabel
+                                      ? `${product.name} - ${selectedVariantLabel}`
+                                      : product.name
+                                  }
+                                  fit="contain"
+                                  fallbackIconSize="sm"
+                                  imgClassName="p-0.5"
+                                />
+                              </div>
+                              <div className="min-w-0">
+                                <p className="font-semibold text-slate-900 dark:text-white truncate">
+                                  {product.name}
+                                </p>
+                                {selectedVariantLabel && (
+                                  <p className="text-[11px] font-semibold text-teal-800 dark:text-teal-400 truncate">
+                                    কালার/ডিজাইন: {selectedVariantLabel}
+                                  </p>
+                                )}
+                                <p className="text-slate-500 dark:text-slate-400 tabular-nums">
+                                  {formatBDT(product.price)} × {quantity} ={' '}
+                                  <strong className="text-slate-900 dark:text-white">
+                                    {formatBDT(product.price * quantity)}
+                                  </strong>
+                                </p>
+                              </div>
                             </div>
-                            <div className="min-w-0">
-                              <p className="font-semibold text-slate-900 dark:text-white truncate">
-                                {product.name}
-                              </p>
-                              <p className="text-slate-500 dark:text-slate-400 tabular-nums">
-                                {formatBDT(product.price)} × {quantity} ={' '}
-                                <strong className="text-slate-900 dark:text-white">
-                                  {formatBDT(product.price * quantity)}
-                                </strong>
-                              </p>
-                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onRemoveItem(product.id, selectedSize, selectedVariantId)
+                              }
+                              aria-label={`${product.name} ডিলিট করুন`}
+                              title="এই পণ্যটি মুছে ফেলুন"
+                              className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/60 cursor-pointer shrink-0"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
                           </div>
 
-                          <button
-                            type="button"
-                            onClick={() => onRemoveItem(product.id, selectedSize)}
-                            aria-label={`${product.name} ডিলিট করুন`}
-                            title="এই পণ্যটি মুছে ফেলুন"
-                            className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/60 cursor-pointer shrink-0"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-
-                        <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
-                          {product.sizes && product.sizes.length > 0 ? (
-                            <div className="flex items-center gap-1.5">
-                              <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                                সাইজ:
+                          <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+                            {product.sizes && product.sizes.length > 0 ? (
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  সাইজ:
+                                </span>
+                                <select
+                                  value={selectedSize || product.sizes[0]}
+                                  onChange={(e) =>
+                                    onChangeItemSize(
+                                      product.id,
+                                      selectedSize,
+                                      selectedVariantId,
+                                      e.target.value
+                                    )
+                                  }
+                                  aria-label="সাইজ নির্বাচন করুন"
+                                  className="h-7 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-900 dark:text-white focus:outline-none focus:border-teal-700"
+                                >
+                                  {product.sizes.map((sz) => (
+                                    <option key={sz} value={sz}>
+                                      {sz}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            ) : (
+                              <span className="text-[11px] text-slate-400">
+                                {selectedVariantLabel || 'স্ট্যান্ডার্ড'}
                               </span>
-                              <select
-                                value={selectedSize || product.sizes[0]}
-                                onChange={(e) =>
-                                  onChangeItemSize(product.id, selectedSize, e.target.value)
-                                }
-                                aria-label="সাইজ নির্বাচন করুন"
-                                className="h-7 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-900 dark:text-white focus:outline-none focus:border-teal-700"
-                              >
-                                {product.sizes.map((sz) => (
-                                  <option key={sz} value={sz}>
-                                    {sz}
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
-                          ) : (
-                            <span className="text-[11px] text-slate-400">স্ট্যান্ডার্ড</span>
-                          )}
+                            )}
 
-                          <div className="inline-flex items-center border border-slate-200 dark:border-slate-700 rounded-lg bg-slate-50 dark:bg-slate-800">
-                            <button
-                              type="button"
-                              onClick={() => onUpdateQty(product.id, selectedSize, -1)}
-                              aria-label="পরিমাণ কমান"
-                              className="w-7 h-7 flex items-center justify-center text-slate-600 dark:text-slate-300 cursor-pointer"
-                            >
-                              <Minus className="w-3 h-3" />
-                            </button>
-                            <span className="w-7 text-center text-[11px] font-bold tabular-nums text-slate-900 dark:text-white">
-                              {quantity}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => onUpdateQty(product.id, selectedSize, 1)}
-                              aria-label="পরিমাণ বাড়ান"
-                              className="w-7 h-7 flex items-center justify-center text-slate-600 dark:text-slate-300 cursor-pointer"
-                            >
-                              <Plus className="w-3 h-3" />
-                            </button>
+                            <div className="inline-flex items-center border border-slate-200 dark:border-slate-700 rounded-lg bg-slate-50 dark:bg-slate-800">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onUpdateQty(product.id, selectedSize, selectedVariantId, -1)
+                                }
+                                aria-label="পরিমাণ কমান"
+                                className="w-7 h-7 flex items-center justify-center text-slate-600 dark:text-slate-300 cursor-pointer"
+                              >
+                                <Minus className="w-3 h-3" />
+                              </button>
+                              <span className="w-7 text-center text-[11px] font-bold tabular-nums text-slate-900 dark:text-white">
+                                {quantity}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onUpdateQty(product.id, selectedSize, selectedVariantId, 1)
+                                }
+                                aria-label="পরিমাণ বাড়ান"
+                                className="w-7 h-7 flex items-center justify-center text-slate-600 dark:text-slate-300 cursor-pointer"
+                              >
+                                <Plus className="w-3 h-3" />
+                              </button>
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    ))}
+                      )
+                    )}
                   </div>
 
                   <div className="pt-3 border-t border-slate-200 dark:border-slate-700 space-y-2 text-sm">

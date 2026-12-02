@@ -49,7 +49,7 @@ import {
 import { Header } from './components/Header';
 import { HeroBanner } from './components/HeroBanner';
 import { ProductCard } from './components/ProductCard';
-import { ProductDetailModal } from './components/ProductDetailModal';
+import { ProductDetailModal, VariantOrderEntry } from './components/ProductDetailModal';
 import { AdBannerSlot } from './components/AdBannerSlot';
 import { CartDrawer } from './components/CartDrawer';
 import { CheckoutModal } from './components/CheckoutModal';
@@ -138,6 +138,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('সব');
   const [activeProduct, setActiveProduct] = useState<Product | null>(null);
+  const [activeProductAction, setActiveProductAction] = useState<'details' | 'order'>('details');
   const [isCartOpen, setIsCartOpen] = useState(false);
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
   const [isTrackOpen, setIsTrackOpen] = useState(false);
@@ -393,56 +394,110 @@ export default function App() {
     });
   }, [products, selectedCategory, searchQuery]);
 
-  // Size-aware Cart Actions
-  const handleAddToCart = (product: Product, qty = 1, selectedSize?: string) => {
-    const resolvedSize =
-      selectedSize ?? (product.sizes && product.sizes.length > 0 ? product.sizes[0] : undefined);
+  // Variant & Size-aware Cart Actions
+  const appendEntriesToCart = (product: Product, entries: VariantOrderEntry[]) => {
+    if (entries.length === 0) return;
     setCart((prev) => {
-      const existing = prev.find(
-        (item) => item.product.id === product.id && item.selectedSize === resolvedSize
-      );
-      if (existing) {
-        return prev.map((item) =>
-          item.product.id === product.id && item.selectedSize === resolvedSize
-            ? { ...item, quantity: item.quantity + qty }
-            : item
+      let next = [...prev];
+      for (const entry of entries) {
+        if (entry.qty <= 0) continue;
+        const resolvedSize =
+          entry.selectedSize ??
+          (product.sizes && product.sizes.length > 0 ? product.sizes[0] : undefined);
+        const targetVarId = entry.variantId || '';
+        const existingIdx = next.findIndex(
+          (item) =>
+            item.product.id === product.id &&
+            item.selectedSize === resolvedSize &&
+            (item.selectedVariantId || '') === targetVarId
         );
+        if (existingIdx !== -1) {
+          next[existingIdx] = {
+            ...next[existingIdx],
+            quantity: next[existingIdx].quantity + entry.qty,
+          };
+        } else {
+          next.push({
+            product,
+            quantity: entry.qty,
+            selectedSize: resolvedSize,
+            selectedVariantId: entry.variantId,
+            selectedVariantLabel: entry.variantLabel,
+            selectedVariantImage: entry.variantImage || product.image,
+          });
+        }
       }
-      return [...prev, { product, quantity: qty, selectedSize: resolvedSize }];
+      return next;
     });
+  };
+
+  const getDefaultCardEntry = (
+    product: Product,
+    selectedSize?: string
+  ): VariantOrderEntry => {
+    const firstVariant = product.variants && product.variants.length > 0 ? product.variants[0] : undefined;
+    const hasMulti = (product.variants?.length || 0) > 1;
+    const resolvedLabel =
+      firstVariant?.label?.trim() || (hasMulti ? 'কালার/ডিজাইন ১' : undefined);
+    return {
+      qty: 1,
+      selectedSize,
+      variantId: hasMulti ? firstVariant?.id : firstVariant?.label ? firstVariant.id : undefined,
+      variantLabel: resolvedLabel,
+      variantImage: firstVariant?.image || product.image,
+    };
+  };
+
+  const handleCardAddToCart = (product: Product, selectedSize?: string) => {
+    const entry = getDefaultCardEntry(product, selectedSize);
+    appendEntriesToCart(product, [entry]);
+    const metaParts = [entry.variantLabel, entry.selectedSize].filter(Boolean).join(', ');
+    showToast(`"${product.name}${metaParts ? ` (${metaParts})` : ''}" কার্টে যোগ করা হয়েছে`);
+  };
+
+  const handleCardOrderNow = (product: Product, selectedSize?: string) => {
+    if (product.variants && product.variants.length > 1) {
+      setActiveProductAction('order');
+      setActiveProduct(product);
+      return;
+    }
+    const entry = getDefaultCardEntry(product, selectedSize);
+    appendEntriesToCart(product, [entry]);
+    setIsCheckoutOpen(true);
+  };
+
+  const handleModalAddToCart = (product: Product, entries: VariantOrderEntry[]) => {
+    appendEntriesToCart(product, entries);
+    const totalQty = entries.reduce((sum, e) => sum + e.qty, 0);
+    const summary = entries
+      .map((e) => `${e.variantLabel || product.name}${entries.length > 1 ? ` ×${e.qty}` : ''}`)
+      .slice(0, 3)
+      .join(', ');
     showToast(
-      `"${product.name}${resolvedSize ? ` (${resolvedSize})` : ''}" কার্টে যোগ করা হয়েছে`
+      entries.length > 1
+        ? `"${product.name}" (${summary}${entries.length > 3 ? '...' : ''}) — মোট ${totalQty} পিস কার্টে যোগ হয়েছে`
+        : `"${product.name}${entries[0]?.variantLabel ? ` (${entries[0].variantLabel})` : ''}" কার্টে যোগ করা হয়েছে`
     );
   };
 
-  const handleOrderNow = (product: Product, qty = 1, selectedSize?: string) => {
-    const resolvedSize =
-      selectedSize ?? (product.sizes && product.sizes.length > 0 ? product.sizes[0] : undefined);
-    setCart((prev) => {
-      const existing = prev.find(
-        (item) => item.product.id === product.id && item.selectedSize === resolvedSize
-      );
-      if (existing) {
-        return prev.map((item) =>
-          item.product.id === product.id && item.selectedSize === resolvedSize
-            ? { ...item, quantity: item.quantity + qty }
-            : item
-        );
-      }
-      return [...prev, { product, quantity: qty, selectedSize: resolvedSize }];
-    });
+  const handleModalOrderNow = (product: Product, entries: VariantOrderEntry[]) => {
+    appendEntriesToCart(product, entries);
     setIsCheckoutOpen(true);
   };
 
   const handleUpdateCartQty = (
     productId: string,
     selectedSize: string | undefined,
+    selectedVariantId: string | undefined,
     delta: number
   ) => {
+    const targetVarId = selectedVariantId || '';
     setCart((prev) =>
       prev
         .map((item) =>
-          item.product.id === productId && item.selectedSize === selectedSize
+          item.product.id === productId &&
+          item.selectedSize === selectedSize &&
+          (item.selectedVariantId || '') === targetVarId
             ? { ...item, quantity: item.quantity + delta }
             : item
         )
@@ -450,10 +505,20 @@ export default function App() {
     );
   };
 
-  const handleRemoveCartItem = (productId: string, selectedSize: string | undefined) => {
+  const handleRemoveCartItem = (
+    productId: string,
+    selectedSize: string | undefined,
+    selectedVariantId: string | undefined
+  ) => {
+    const targetVarId = selectedVariantId || '';
     setCart((prev) =>
       prev.filter(
-        (item) => !(item.product.id === productId && item.selectedSize === selectedSize)
+        (item) =>
+          !(
+            item.product.id === productId &&
+            item.selectedSize === selectedSize &&
+            (item.selectedVariantId || '') === targetVarId
+          )
       )
     );
   };
@@ -461,28 +526,47 @@ export default function App() {
   const handleChangeCartItemSize = (
     productId: string,
     oldSize: string | undefined,
+    selectedVariantId: string | undefined,
     newSize: string
   ) => {
     if (oldSize === newSize) return;
+    const targetVarId = selectedVariantId || '';
     setCart((prev) => {
       const target = prev.find(
-        (item) => item.product.id === productId && item.selectedSize === oldSize
+        (item) =>
+          item.product.id === productId &&
+          item.selectedSize === oldSize &&
+          (item.selectedVariantId || '') === targetVarId
       );
       if (!target) return prev;
       const alreadyHasNewSize = prev.find(
-        (item) => item.product.id === productId && item.selectedSize === newSize
+        (item) =>
+          item.product.id === productId &&
+          item.selectedSize === newSize &&
+          (item.selectedVariantId || '') === targetVarId
       );
       if (alreadyHasNewSize) {
         return prev
-          .filter((item) => !(item.product.id === productId && item.selectedSize === oldSize))
+          .filter(
+            (item) =>
+              !(
+                item.product.id === productId &&
+                item.selectedSize === oldSize &&
+                (item.selectedVariantId || '') === targetVarId
+              )
+          )
           .map((item) =>
-            item.product.id === productId && item.selectedSize === newSize
+            item.product.id === productId &&
+            item.selectedSize === newSize &&
+            (item.selectedVariantId || '') === targetVarId
               ? { ...item, quantity: item.quantity + target.quantity }
               : item
           );
       }
       return prev.map((item) =>
-        item.product.id === productId && item.selectedSize === oldSize
+        item.product.id === productId &&
+        item.selectedSize === oldSize &&
+        (item.selectedVariantId || '') === targetVarId
           ? { ...item, selectedSize: newSize }
           : item
       );
@@ -857,9 +941,12 @@ export default function App() {
                     <ProductCard
                       key={product.id}
                       product={product}
-                      onViewDetails={setActiveProduct}
-                      onAddToCart={(p, sz) => handleAddToCart(p, 1, sz)}
-                      onOrderNow={(p, sz) => handleOrderNow(p, 1, sz)}
+                      onViewDetails={(p) => {
+                        setActiveProductAction('details');
+                        setActiveProduct(p);
+                      }}
+                      onAddToCart={(p, sz) => handleCardAddToCart(p, sz)}
+                      onOrderNow={(p, sz) => handleCardOrderNow(p, sz)}
                     />
                   ))}
                 </div>
@@ -872,9 +959,12 @@ export default function App() {
                       <ProductCard
                         key={product.id}
                         product={product}
-                        onViewDetails={setActiveProduct}
-                        onAddToCart={(p, sz) => handleAddToCart(p, 1, sz)}
-                        onOrderNow={(p, sz) => handleOrderNow(p, 1, sz)}
+                        onViewDetails={(p) => {
+                          setActiveProductAction('details');
+                          setActiveProduct(p);
+                        }}
+                        onAddToCart={(p, sz) => handleCardAddToCart(p, sz)}
+                        onOrderNow={(p, sz) => handleCardOrderNow(p, sz)}
                       />
                     ))}
                   </div>
@@ -966,9 +1056,10 @@ export default function App() {
       {/* Product Detail Modal */}
       <ProductDetailModal
         product={activeProduct}
+        initialAction={activeProductAction}
         onClose={() => setActiveProduct(null)}
-        onAddToCart={handleAddToCart}
-        onOrderNow={handleOrderNow}
+        onAddToCart={handleModalAddToCart}
+        onOrderNow={handleModalOrderNow}
       />
 
       {/* Cart Drawer */}

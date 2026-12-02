@@ -26,6 +26,7 @@
         "price": { "type": "number" },
         "oldPrice": { "type": "number" },
         "image": { "type": "string", "maxLength": 600000 },
+        "variants": { "type": "array", "description": "Optional multi-color or multi-design variant images and labels" },
         "description": { "type": "string", "maxLength": 10000 },
         "inStock": { "type": "boolean" },
         "label": { "type": "string", "maxLength": 80 },

@@ -20,6 +20,7 @@ import {
   OrderStatus,
   PaymentMethodConfig,
   Product,
+  ProductVariant,
   ShopSettings,
 } from '../types/store';
 import {
@@ -129,18 +130,42 @@ export function writeCachedProducts(products: Product[]): void {
   try {
     window.localStorage.setItem(PRODUCTS_CACHE_KEY, JSON.stringify(products));
   } catch {
-    // Fallback if storage quota is tight due to many large inline images: cache metadata & compact images
+    // Fallback if storage quota is tight due to many inline variant images: keep compact images first
     try {
       const compact = products.map((p) => ({
         ...p,
         image:
-          p.image && p.image.startsWith('data:') && p.image.length > 120000
+          p.image && p.image.startsWith('data:') && p.image.length > 90000
             ? ''
             : p.image,
+        variants: Array.isArray(p.variants)
+          ? p.variants.map((v) => ({
+              ...v,
+              image:
+                v.image && v.image.startsWith('data:') && v.image.length > 60000
+                  ? ''
+                  : v.image,
+            }))
+          : undefined,
       }));
       window.localStorage.setItem(PRODUCTS_CACHE_KEY, JSON.stringify(compact));
     } catch {
-      // Ignore storage quota or private mode errors silently
+      // Final fallback: strip all inline data URLs cleanly
+      try {
+        const metaOnly = products.map((p) => ({
+          ...p,
+          image: p.image?.startsWith('data:') ? '' : p.image,
+          variants: Array.isArray(p.variants)
+            ? p.variants.map((v) => ({
+                ...v,
+                image: v.image?.startsWith('data:') ? '' : v.image,
+              }))
+            : undefined,
+        }));
+        window.localStorage.setItem(PRODUCTS_CACHE_KEY, JSON.stringify(metaOnly));
+      } catch {
+        // Ignore storage quota or private mode errors silently
+      }
     }
   }
 }
@@ -267,13 +292,16 @@ export async function prefetchProductsViaRest(): Promise<Product[] | null> {
       };
       const docId = row.document.name?.split('/').pop() || '';
       if (!d.name) continue;
+      const variants = normalizeProductVariants(d.variants);
+      const coverImage = (d.image || '').trim() || variants[0]?.image || '';
       items.push({
         id: d.id || docId,
         name: d.name,
         category: d.category || 'অন্যান্য',
         price: Number(d.price) || 0,
         oldPrice: typeof d.oldPrice === 'number' ? d.oldPrice : undefined,
-        image: d.image || '',
+        image: coverImage,
+        variants,
         description: d.description || '',
         inStock: d.inStock !== false,
         label: d.label,
@@ -309,10 +337,33 @@ export async function hashNormalizedPhone(rawPhone: string): Promise<string> {
   return ((h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0')).repeat(4).slice(0, 64);
 }
 
+function normalizeProductVariants(raw: unknown): ProductVariant[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(
+      (v): v is Partial<ProductVariant> =>
+        Boolean(v && typeof v === 'object' && typeof (v as ProductVariant).image === 'string')
+    )
+    .map((v, idx) => ({
+      id: typeof v.id === 'string' && v.id.trim() ? v.id.trim().slice(0, 64) : `var-${idx + 1}`,
+      label: typeof v.label === 'string' ? v.label.trim().slice(0, 80) : '',
+      image: (v.image || '').trim(),
+    }))
+    .filter((v) => v.image.length > 0)
+    .slice(0, 10);
+}
+
 function cleanProductForFirestore(product: Product, sortOrder: number) {
-  const safeImage = (product.image || '').trim();
+  const cleanVariants = normalizeProductVariants(product.variants);
+  const safeImage = (product.image || '').trim() || cleanVariants[0]?.image || '';
   if (safeImage.length > 595000) {
     throw new Error('পণ্যের ছবির সাইজ বা URL নির্ধারিত সীমার চেয়ে বড়। অনুগ্রহ করে ছবিটি পুনরায় আপলোড করুন।');
+  }
+  const totalVariantBytes = cleanVariants.reduce((sum, v) => sum + v.image.length, 0);
+  if (safeImage.length + totalVariantBytes > 880000) {
+    throw new Error(
+      `“${product.name}” প্রোডাক্টের সব ছবির সম্মিলিত সাইজ অনেক বড়। অনুগ্রহ করে ছবিগুলো পুনরায় আপলোড বা সংখ্যা কমান।`
+    );
   }
   const payload: Record<string, unknown> = {
     id: product.id,
@@ -320,6 +371,7 @@ function cleanProductForFirestore(product: Product, sortOrder: number) {
     category: (product.category || 'অন্যান্য').trim().slice(0, 100),
     price: Math.max(0, Number(product.price) || 0),
     image: safeImage,
+    variants: cleanVariants,
     description: (product.description || '').slice(0, 10000),
     inStock: Boolean(product.inStock),
     isPublic: true,
@@ -447,13 +499,16 @@ export function subscribeToProducts(
       const items: Array<Product & { sortOrder?: number }> = [];
       snap.forEach((docSnap) => {
         const d = docSnap.data() as Product & { sortOrder?: number };
+        const variants = normalizeProductVariants(d.variants);
+        const coverImage = (d.image || '').trim() || variants[0]?.image || '';
         items.push({
           id: d.id || docSnap.id,
           name: d.name,
           category: d.category,
           price: d.price,
           oldPrice: d.oldPrice,
-          image: d.image,
+          image: coverImage,
+          variants,
           description: d.description,
           inStock: d.inStock,
           label: d.label,
@@ -597,6 +652,8 @@ function cleanOrderForFirestore(order: Order, phoneHash: string, preserveServerT
         image: item.image,
       };
       if (item.selectedSize) entry.selectedSize = item.selectedSize;
+      if (item.selectedVariantId) entry.selectedVariantId = item.selectedVariantId;
+      if (item.selectedVariantLabel) entry.selectedVariantLabel = item.selectedVariantLabel;
       return entry;
     }),
   };
@@ -660,10 +717,32 @@ export async function saveAllAdminChangesToFirestore(
   };
 
   const safeProducts = await Promise.all(
-    payload.products.map(async (p) => ({
-      ...p,
-      image: await recompressDataUrlToFit(p.image || '', 420000, 960),
-    }))
+    payload.products.map(async (p) => {
+      const rawVariants = normalizeProductVariants(p.variants);
+      const totalDataSlots =
+        (p.image?.startsWith('data:image/') ? 1 : 0) +
+        rawVariants.filter((v) => v.image.startsWith('data:image/')).length;
+      const perImageBudget =
+        totalDataSlots > 0
+          ? Math.max(45000, Math.min(380000, Math.floor(680000 / totalDataSlots)))
+          : 380000;
+      const targetDim = rawVariants.length > 2 ? 760 : 960;
+
+      const compressedVariants = await Promise.all(
+        rawVariants.map(async (v) => ({
+          ...v,
+          image: await recompressDataUrlToFit(v.image, perImageBudget, targetDim),
+        }))
+      );
+      const rawCover = (p.image || '').trim() || compressedVariants[0]?.image || '';
+      const compressedCover = await recompressDataUrlToFit(rawCover, perImageBudget, targetDim);
+
+      return {
+        ...p,
+        image: compressedCover,
+        variants: compressedVariants,
+      };
+    })
   );
 
   const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];

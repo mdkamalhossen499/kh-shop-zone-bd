@@ -409,8 +409,10 @@ export function buildAdminOrderWhatsAppUrl(
   const itemLines = order.items
     .map((i, idx) => {
       const imgUrl = resolvePublicImageUrl(i.image);
+      const variantPart = i.selectedVariantLabel ? ` [কালার/ডিজাইন: ${i.selectedVariantLabel}]` : '';
+      const sizePart = i.selectedSize ? ` [সাইজ: ${i.selectedSize}]` : '';
       return [
-        `${idx + 1}. ${i.name}${i.selectedSize ? ` [সাইজ: ${i.selectedSize}]` : ''} (${i.quantity}×) = ${formatBDT(i.price * i.quantity)}`,
+        `${idx + 1}. ${i.name}${variantPart}${sizePart} (${i.quantity}×) = ${formatBDT(i.price * i.quantity)}`,
         imgUrl ? `   ছবি: ${imgUrl}` : '',
       ]
         .filter(Boolean)

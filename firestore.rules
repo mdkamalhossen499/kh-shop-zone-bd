@@ -64,7 +64,7 @@ service cloud.firestore {
 
     function isValidProduct(data, productId) {
       return data.keys().hasAll(['id', 'name', 'category', 'price', 'image', 'description', 'inStock', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'name', 'category', 'price', 'oldPrice', 'image', 'description', 'inStock', 'label', 'sizes', 'sortOrder', 'isPublic', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'category', 'price', 'oldPrice', 'image', 'variants', 'description', 'inStock', 'label', 'sizes', 'sortOrder', 'isPublic', 'updatedAt'])
         && data.id is string
         && data.id == productId
         && data.name is string
@@ -78,6 +78,7 @@ service cloud.firestore {
         && (!('oldPrice' in data) || data.oldPrice == null || (data.oldPrice is number && data.oldPrice >= 0))
         && data.image is string
         && data.image.size() <= 600000
+        && (!('variants' in data) || (data.variants is list && data.variants.size() <= 10 && (data.variants.size() == 0 || data.variants[0] is map)))
         && data.description is string
         && data.description.size() <= 10000
         && data.inStock is bool
@@ -193,7 +194,7 @@ service cloud.firestore {
         && isValidId(productId)
         && isValidProduct(incoming(), productId)
         && incoming().id == existing().id
-        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'price', 'oldPrice', 'image', 'description', 'inStock', 'label', 'sizes', 'sortOrder', 'isPublic', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'price', 'oldPrice', 'image', 'variants', 'description', 'inStock', 'label', 'sizes', 'sortOrder', 'isPublic', 'updatedAt']);
       allow delete: if isAdmin() && isValidId(productId);
     }
 
