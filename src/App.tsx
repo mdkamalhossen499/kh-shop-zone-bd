@@ -1,0 +1,823 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Search,
+  X,
+  PackageSearch,
+  CheckCircle2,
+  ClipboardCheck,
+  Headphones,
+  Loader2,
+} from 'lucide-react';
+import { onAuthStateChanged, signOut, User } from 'firebase/auth';
+import {
+  AdSlotConfig,
+  CartItem,
+  DeliveryConfig,
+  Order,
+  PaymentMethodConfig,
+  Product,
+  ShopSettings,
+  StoreBackupPayload,
+} from './types/store';
+import {
+  DEFAULT_ADS,
+  DEFAULT_CATEGORIES,
+  DEFAULT_DELIVERY_CONFIG,
+  DEFAULT_ORDERS,
+  DEFAULT_PAYMENT_METHODS,
+  DEFAULT_PRODUCTS,
+  DEFAULT_SHOP_SETTINGS,
+} from './data/defaultStore';
+import { getSupportUrl } from './utils/crypto';
+import {
+  auth,
+  isAuthorizedAdminUser,
+  testFirestoreConnection,
+} from './firebase';
+import {
+  saveAllAdminChangesToFirestore,
+  seedInitialStoreToFirestore,
+  subscribeToAdminOrders,
+  subscribeToProducts,
+  subscribeToPublicStoreConfig,
+} from './services/firestoreStore';
+import { Header } from './components/Header';
+import { HeroBanner } from './components/HeroBanner';
+import { ProductCard } from './components/ProductCard';
+import { ProductDetailModal } from './components/ProductDetailModal';
+import { AdBannerSlot } from './components/AdBannerSlot';
+import { CartDrawer } from './components/CartDrawer';
+import { CheckoutModal } from './components/CheckoutModal';
+import { OrderTrackModal } from './components/OrderTrackModal';
+import { AdminLoginModal } from './components/AdminLoginModal';
+import { AdminPanelModal } from './components/AdminPanelModal';
+import { WelcomePopupModal } from './components/WelcomePopupModal';
+import { PaymentLogo } from './components/PaymentLogos';
+
+export default function App() {
+  // Live Storefront State backed directly by Firebase Firestore (zero localStorage)
+  const [settings, setSettings] = useState<ShopSettings>(DEFAULT_SHOP_SETTINGS);
+  const [categories, setCategories] = useState<string[]>(DEFAULT_CATEGORIES);
+  const [products, setProducts] = useState<Product[]>(DEFAULT_PRODUCTS);
+  const [paymentMethods, setPaymentMethods] = useState<PaymentMethodConfig[]>(
+    DEFAULT_PAYMENT_METHODS
+  );
+  const [delivery, setDelivery] = useState<DeliveryConfig>(DEFAULT_DELIVERY_CONFIG);
+  const [ads, setAds] = useState<{ mid_grid: AdSlotConfig; bottom: AdSlotConfig }>(DEFAULT_ADS);
+  const [adminOrders, setAdminOrders] = useState<Order[]>([]);
+
+  const [storeConfigLoaded, setStoreConfigLoaded] = useState(false);
+  const [storeExistsInDb, setStoreExistsInDb] = useState<boolean | null>(null);
+  const [productsLoaded, setProductsLoaded] = useState(false);
+
+  // Cart & Day/Night Theme State (in-memory React state, zero localStorage)
+  const [cart, setCart] = useState<CartItem[]>([]);
+  const [isDark, setIsDark] = useState(false);
+
+  // Storefront UI State
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedCategory, setSelectedCategory] = useState('সব');
+  const [activeProduct, setActiveProduct] = useState<Product | null>(null);
+  const [isCartOpen, setIsCartOpen] = useState(false);
+  const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
+  const [isTrackOpen, setIsTrackOpen] = useState(false);
+  const [isWelcomeOpen, setIsWelcomeOpen] = useState(false);
+  const welcomeShownRef = useRef(false);
+
+  // Firebase Google Auth Admin State — strictly restricted to authorized Gmail accounts
+  const [isAuthReady, setIsAuthReady] = useState(false);
+  const [adminUser, setAdminUser] = useState<User | null>(null);
+  const [isAdminUnlocked, setIsAdminUnlocked] = useState(false);
+  const [isAdminLoginOpen, setIsAdminLoginOpen] = useState(false);
+  const [isAdminPanelOpen, setIsAdminPanelOpen] = useState(false);
+  const [authRejectError, setAuthRejectError] = useState('');
+  const seededOnceRef = useRef(false);
+
+  // Toast notification
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  const showToast = (msg: string) => {
+    setToastMsg(msg);
+  };
+
+  useEffect(() => {
+    if (!toastMsg) return;
+    const t = setTimeout(() => setToastMsg(null), 3200);
+    return () => clearTimeout(t);
+  }, [toastMsg]);
+
+  // Apply .dark class to <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    if (isDark) {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+  }, [isDark]);
+
+  // Test Firestore connectivity at boot
+  useEffect(() => {
+    testFirestoreConnection();
+  }, []);
+
+  // Listen to Firebase Auth state changes
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      if (user) {
+        if (isAuthorizedAdminUser(user)) {
+          setAdminUser(user);
+          setAuthRejectError('');
+        } else {
+          await signOut(auth);
+          setAdminUser(null);
+          setIsAdminUnlocked(false);
+          setIsAdminPanelOpen(false);
+          setAuthRejectError('অননুমোদিত অ্যাকাউন্ট — শুধুমাত্র নির্ধারিত অ্যাডমিন জিমেইল অনুমোদিত');
+        }
+      } else {
+        setAdminUser(null);
+        setIsAdminUnlocked(false);
+        setIsAdminPanelOpen(false);
+      }
+      setIsAuthReady(true);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // Subscribe to Public Store Configuration (`storeConfig/main`)
+  useEffect(() => {
+    const unsubscribe = subscribeToPublicStoreConfig(
+      (data) => {
+        setStoreExistsInDb(data.existsInDb);
+        if (data.existsInDb) {
+          setSettings(data.settings);
+          setCategories(data.categories);
+          setPaymentMethods(data.paymentMethods);
+          setDelivery(data.delivery);
+          setAds(data.ads);
+        } else {
+          setSettings(DEFAULT_SHOP_SETTINGS);
+          setCategories(DEFAULT_CATEGORIES);
+          setPaymentMethods(DEFAULT_PAYMENT_METHODS);
+          setDelivery(DEFAULT_DELIVERY_CONFIG);
+          setAds(DEFAULT_ADS);
+        }
+        setStoreConfigLoaded(true);
+      },
+      (err) => {
+        console.error('Store config subscription error:', err);
+        setStoreConfigLoaded(true);
+      }
+    );
+    return () => unsubscribe();
+  }, []);
+
+  // Subscribe to Public Products (`products`)
+  useEffect(() => {
+    const unsubscribe = subscribeToProducts(
+      (liveProducts) => {
+        if (liveProducts.length > 0 || storeExistsInDb) {
+          setProducts(liveProducts);
+        } else {
+          setProducts(DEFAULT_PRODUCTS);
+        }
+        setProductsLoaded(true);
+      },
+      (err) => {
+        console.error('Products subscription error:', err);
+        setProductsLoaded(true);
+      }
+    );
+    return () => unsubscribe();
+  }, [storeExistsInDb]);
+
+  // Seed initial store structure to Firestore once when an authorized Admin signs in to an empty DB
+  useEffect(() => {
+    if (
+      storeConfigLoaded &&
+      storeExistsInDb === false &&
+      isAdminUnlocked &&
+      adminUser?.email &&
+      isAuthorizedAdminUser(adminUser) &&
+      !seededOnceRef.current
+    ) {
+      seededOnceRef.current = true;
+      seedInitialStoreToFirestore(adminUser.email)
+        .then(() => {
+          showToast('প্রাথমিক স্টোর ডেটা সফলভাবে Firebase-এ সেটআপ হয়েছে!');
+        })
+        .catch((err) => {
+          console.error('Auto-seed error:', err);
+          seededOnceRef.current = false;
+        });
+    }
+  }, [storeConfigLoaded, storeExistsInDb, isAdminUnlocked, adminUser]);
+
+  // Subscribe to Admin Orders ONLY when verified Admin is unlocked
+  useEffect(() => {
+    if (!isAuthReady || !isAdminUnlocked || !isAuthorizedAdminUser(adminUser)) {
+      setAdminOrders([]);
+      return;
+    }
+    const unsubscribe = subscribeToAdminOrders(
+      (liveOrders) => {
+        setAdminOrders(liveOrders);
+      },
+      (err) => {
+        console.error('Admin orders subscription error:', err);
+      }
+    );
+    return () => unsubscribe();
+  }, [isAuthReady, isAdminUnlocked, adminUser]);
+
+  // Show Welcome Popup once per visit after config loads
+  useEffect(() => {
+    if (!storeConfigLoaded || welcomeShownRef.current) return;
+    if (!settings.welcomePopup?.enabled) return;
+    welcomeShownRef.current = true;
+    const timer = setTimeout(() => {
+      setIsWelcomeOpen(true);
+    }, 450);
+    return () => clearTimeout(timer);
+  }, [storeConfigLoaded, settings.welcomePopup?.enabled]);
+
+  // Sync page title
+  useEffect(() => {
+    document.title = `${settings.shopName} — আধুনিক অনলাইন শপ`;
+  }, [settings.shopName]);
+
+  // Categories Filter List (Admin managed categories + any product categories)
+  const displayCategories = useMemo(() => {
+    const fromProducts = products.map((p) => p.category).filter(Boolean);
+    const merged = Array.from(new Set([...categories, ...fromProducts]));
+    return ['সব', ...merged];
+  }, [categories, products]);
+
+  useEffect(() => {
+    if (selectedCategory !== 'সব' && !displayCategories.includes(selectedCategory)) {
+      setSelectedCategory('সব');
+    }
+  }, [displayCategories, selectedCategory]);
+
+  const filteredProducts = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return products.filter((p) => {
+      const catMatch = selectedCategory === 'সব' || p.category === selectedCategory;
+      const queryMatch =
+        !q ||
+        p.name.toLowerCase().includes(q) ||
+        p.category.toLowerCase().includes(q) ||
+        p.description.toLowerCase().includes(q);
+      return catMatch && queryMatch;
+    });
+  }, [products, selectedCategory, searchQuery]);
+
+  // Size-aware Cart Actions
+  const handleAddToCart = (product: Product, qty = 1, selectedSize?: string) => {
+    const resolvedSize =
+      selectedSize ?? (product.sizes && product.sizes.length > 0 ? product.sizes[0] : undefined);
+    setCart((prev) => {
+      const existing = prev.find(
+        (item) => item.product.id === product.id && item.selectedSize === resolvedSize
+      );
+      if (existing) {
+        return prev.map((item) =>
+          item.product.id === product.id && item.selectedSize === resolvedSize
+            ? { ...item, quantity: item.quantity + qty }
+            : item
+        );
+      }
+      return [...prev, { product, quantity: qty, selectedSize: resolvedSize }];
+    });
+    showToast(
+      `"${product.name}${resolvedSize ? ` (${resolvedSize})` : ''}" কার্টে যোগ করা হয়েছে`
+    );
+  };
+
+  const handleOrderNow = (product: Product, qty = 1, selectedSize?: string) => {
+    const resolvedSize =
+      selectedSize ?? (product.sizes && product.sizes.length > 0 ? product.sizes[0] : undefined);
+    setCart((prev) => {
+      const existing = prev.find(
+        (item) => item.product.id === product.id && item.selectedSize === resolvedSize
+      );
+      if (existing) {
+        return prev.map((item) =>
+          item.product.id === product.id && item.selectedSize === resolvedSize
+            ? { ...item, quantity: item.quantity + qty }
+            : item
+        );
+      }
+      return [...prev, { product, quantity: qty, selectedSize: resolvedSize }];
+    });
+    setIsCheckoutOpen(true);
+  };
+
+  const handleUpdateCartQty = (
+    productId: string,
+    selectedSize: string | undefined,
+    delta: number
+  ) => {
+    setCart((prev) =>
+      prev
+        .map((item) =>
+          item.product.id === productId && item.selectedSize === selectedSize
+            ? { ...item, quantity: item.quantity + delta }
+            : item
+        )
+        .filter((item) => item.quantity > 0)
+    );
+  };
+
+  const handleRemoveCartItem = (productId: string, selectedSize: string | undefined) => {
+    setCart((prev) =>
+      prev.filter(
+        (item) => !(item.product.id === productId && item.selectedSize === selectedSize)
+      )
+    );
+  };
+
+  const handleChangeCartItemSize = (
+    productId: string,
+    oldSize: string | undefined,
+    newSize: string
+  ) => {
+    if (oldSize === newSize) return;
+    setCart((prev) => {
+      const target = prev.find(
+        (item) => item.product.id === productId && item.selectedSize === oldSize
+      );
+      if (!target) return prev;
+      const alreadyHasNewSize = prev.find(
+        (item) => item.product.id === productId && item.selectedSize === newSize
+      );
+      if (alreadyHasNewSize) {
+        return prev
+          .filter((item) => !(item.product.id === productId && item.selectedSize === oldSize))
+          .map((item) =>
+            item.product.id === productId && item.selectedSize === newSize
+              ? { ...item, quantity: item.quantity + target.quantity }
+              : item
+          );
+      }
+      return prev.map((item) =>
+        item.product.id === productId && item.selectedSize === oldSize
+          ? { ...item, selectedSize: newSize }
+          : item
+      );
+    });
+  };
+
+  const handleOrderComplete = (newOrder: Order) => {
+    setCart([]);
+    showToast(`অর্ডার ${newOrder.id} সফলভাবে সম্পন্ন হয়েছে`);
+  };
+
+  // Admin Access Handlers
+  const handleOpenAdmin = () => {
+    if (isAdminUnlocked && isAuthorizedAdminUser(adminUser)) {
+      setIsAdminPanelOpen(true);
+    } else {
+      setAuthRejectError('');
+      setIsAdminLoginOpen(true);
+    }
+  };
+
+  const handleAdminAuthSuccess = (user: User) => {
+    if (!isAuthorizedAdminUser(user)) {
+      setAuthRejectError('অননুমোদিত অ্যাকাউন্ট — শুধুমাত্র নির্ধারিত অ্যাডমিন জিমেইল অনুমোদিত');
+      return;
+    }
+    setAdminUser(user);
+    setAuthRejectError('');
+    setIsAdminUnlocked(true);
+    setIsAdminLoginOpen(false);
+    setIsAdminPanelOpen(true);
+  };
+
+  const handleLockToHome = async () => {
+    setIsAdminUnlocked(false);
+    setIsAdminPanelOpen(false);
+    setIsAdminLoginOpen(false);
+    try {
+      await signOut(auth);
+    } catch {
+      // ignore
+    }
+    setAdminUser(null);
+    showToast('অ্যাডমিন প্যানেল লক করে হোমপেজে ফিরে আসা হয়েছে');
+  };
+
+  const handleLogoutToHome = async () => {
+    setIsAdminUnlocked(false);
+    setIsAdminPanelOpen(false);
+    setIsAdminLoginOpen(false);
+    try {
+      await signOut(auth);
+    } catch {
+      // ignore
+    }
+    setAdminUser(null);
+    showToast('অ্যাডমিন প্যানেল থেকে লগআউট সম্পন্ন');
+  };
+
+  const handleSaveAllAdminChanges = async (payload: {
+    settings: ShopSettings;
+    categories: string[];
+    products: Product[];
+    paymentMethods: PaymentMethodConfig[];
+    delivery: DeliveryConfig;
+    ads: { mid_grid: AdSlotConfig; bottom: AdSlotConfig };
+    orders: Order[];
+  }) => {
+    const email = adminUser?.email || '';
+    const existingProductIds = storeExistsInDb ? products.map((p) => p.id) : [];
+    await saveAllAdminChangesToFirestore(
+      payload,
+      existingProductIds,
+      adminOrders,
+      email
+    );
+  };
+
+  const handleImportBackup = async (payload: StoreBackupPayload) => {
+    const email = adminUser?.email || '';
+    const mergedSettings: ShopSettings = {
+      ...DEFAULT_SHOP_SETTINGS,
+      ...payload.settings,
+      welcomePopup: {
+        ...DEFAULT_SHOP_SETTINGS.welcomePopup,
+        ...(payload.settings.welcomePopup || {}),
+      },
+      support: {
+        ...DEFAULT_SHOP_SETTINGS.support,
+        ...(payload.settings.support || {}),
+      },
+    };
+    const existingProductIds = storeExistsInDb ? products.map((p) => p.id) : [];
+    await saveAllAdminChangesToFirestore(
+      {
+        settings: mergedSettings,
+        categories: payload.categories || categories,
+        products: payload.products,
+        paymentMethods: payload.paymentMethods || paymentMethods,
+        delivery: payload.delivery
+          ? { ...DEFAULT_DELIVERY_CONFIG, ...payload.delivery }
+          : delivery,
+        ads: payload.ads || ads,
+        orders: payload.orders || adminOrders,
+      },
+      existingProductIds,
+      adminOrders,
+      email
+    );
+  };
+
+  const handleResetDemo = async (): Promise<StoreBackupPayload> => {
+    const email = adminUser?.email || '';
+    const existingProductIds = storeExistsInDb ? products.map((p) => p.id) : [];
+    await saveAllAdminChangesToFirestore(
+      {
+        settings: DEFAULT_SHOP_SETTINGS,
+        categories: DEFAULT_CATEGORIES,
+        products: DEFAULT_PRODUCTS,
+        paymentMethods: DEFAULT_PAYMENT_METHODS,
+        delivery: DEFAULT_DELIVERY_CONFIG,
+        ads: DEFAULT_ADS,
+        orders: DEFAULT_ORDERS,
+      },
+      existingProductIds,
+      adminOrders,
+      email
+    );
+    return {
+      version: 4,
+      exportedAt: new Date().toISOString(),
+      settings: DEFAULT_SHOP_SETTINGS,
+      categories: DEFAULT_CATEGORIES,
+      products: DEFAULT_PRODUCTS,
+      paymentMethods: DEFAULT_PAYMENT_METHODS,
+      delivery: DEFAULT_DELIVERY_CONFIG,
+      ads: DEFAULT_ADS,
+      orders: DEFAULT_ORDERS,
+    };
+  };
+
+  const cartCount = cart.reduce((sum, item) => sum + item.quantity, 0);
+  const firstHalfProducts = filteredProducts.slice(0, 4);
+  const secondHalfProducts = filteredProducts.slice(4);
+  const enabledPayments = paymentMethods.filter((pm) => pm.enabled);
+  const supportUrl = getSupportUrl(
+    settings.support?.customLink,
+    settings.support?.phone,
+    settings.whatsappNumber
+  );
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#F8FAFC] dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors duration-200">
+      {/* Sticky Top Header */}
+      <Header
+        settings={settings}
+        searchQuery={searchQuery}
+        onSearchChange={setSearchQuery}
+        cartCount={cartCount}
+        onOpenCart={() => setIsCartOpen(true)}
+        onOpenAdmin={handleOpenAdmin}
+        isAdminUnlocked={isAdminUnlocked}
+        isDark={isDark}
+        onToggleTheme={() => setIsDark((d) => !d)}
+      />
+
+      {/* Mobile Search Bar */}
+      <div className="md:hidden px-3 pt-3">
+        <div className="relative">
+          <Search
+            className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+            aria-hidden="true"
+          />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="পণ্য খুঁজুন..."
+            aria-label="পণ্য খুঁজুন"
+            className="w-full h-10 pl-10 pr-9 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:border-teal-700"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              aria-label="সার্চ মুছুন"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Hero / Shop Banner */}
+      <HeroBanner settings={settings} />
+
+      {/* Main Catalog Section */}
+      <main id="products" className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-6 sm:py-8">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5">
+          <div>
+            <h2 className="text-lg sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
+              আমাদের পণ্যসমূহ
+            </h2>
+            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+              {productsLoaded
+                ? `মোট ${filteredProducts.length}টি পণ্য প্রদর্শিত হচ্ছে`
+                : 'লাইভ স্টোর লোড হচ্ছে...'}
+            </p>
+          </div>
+
+          <div
+            className="flex items-center gap-1.5 overflow-x-auto pb-1"
+            role="tablist"
+            aria-label="পণ্যের ক্যাটাগরি"
+          >
+            {displayCategories.map((cat) => {
+              const active = selectedCategory === cat;
+              return (
+                <button
+                  key={cat}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setSelectedCategory(cat)}
+                  className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                    active
+                      ? 'bg-slate-900 dark:bg-teal-600 text-white'
+                      : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {cat}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Product Grid */}
+        {!productsLoaded && !storeConfigLoaded ? (
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-12 text-center space-y-3">
+            <Loader2 className="w-8 h-8 text-teal-700 dark:text-teal-400 animate-spin mx-auto" />
+            <p className="text-sm font-medium text-slate-600 dark:text-slate-300">
+              লাইভ পণ্য ও স্টোর তথ্য লোড হচ্ছে...
+            </p>
+          </div>
+        ) : filteredProducts.length === 0 ? (
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-10 text-center space-y-3">
+            <PackageSearch className="w-10 h-10 text-slate-400 mx-auto" />
+            <h3 className="text-base font-bold text-slate-800 dark:text-white">
+              কোনো পণ্য পাওয়া যায়নি
+            </h3>
+            <p className="text-sm text-slate-500 dark:text-slate-400">
+              অন্য ক্যাটাগরি বা সার্চ কীওয়ার্ড দিয়ে চেষ্টা করুন।
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setSelectedCategory('সব');
+              }}
+              className="px-4 py-2 rounded-xl bg-teal-700 text-white text-xs font-semibold cursor-pointer"
+            >
+              সব পণ্য দেখুন
+            </button>
+          </div>
+        ) : (
+          <>
+            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-5">
+              {firstHalfProducts.map((product) => (
+                <ProductCard
+                  key={product.id}
+                  product={product}
+                  onViewDetails={setActiveProduct}
+                  onAddToCart={(p, sz) => handleAddToCart(p, 1, sz)}
+                  onOrderNow={(p, sz) => handleOrderNow(p, 1, sz)}
+                />
+              ))}
+            </div>
+
+            <AdBannerSlot ad={ads.mid_grid} />
+
+            {secondHalfProducts.length > 0 && (
+              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-5">
+                {secondHalfProducts.map((product) => (
+                  <ProductCard
+                    key={product.id}
+                    product={product}
+                    onViewDetails={setActiveProduct}
+                    onAddToCart={(p, sz) => handleAddToCart(p, 1, sz)}
+                    onOrderNow={(p, sz) => handleOrderNow(p, 1, sz)}
+                  />
+                ))}
+              </div>
+            )}
+          </>
+        )}
+
+        <AdBannerSlot ad={ads.bottom} />
+      </main>
+
+      {/* Footer */}
+      <footer className="bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 mt-auto transition-colors">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-5">
+          {enabledPayments.length > 0 && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-5 border-b border-slate-100 dark:border-slate-800">
+              <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                নিরাপদ পেমেন্ট মাধ্যমসমূহ:
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                {enabledPayments.map((pm) => (
+                  <PaymentLogo key={pm.id} id={pm.id} className="h-7 w-auto" />
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-600 dark:text-slate-400">
+            <p className="font-medium text-center sm:text-left">{settings.footerText}</p>
+            <div className="flex flex-wrap items-center justify-center gap-4">
+              {settings.support?.enabled && (
+                <a
+                  href={supportUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 font-semibold text-teal-700 dark:text-teal-400 hover:underline"
+                >
+                  <Headphones className="w-3.5 h-3.5" />
+                  <span>{settings.support.label || '২৪/৭ সাপোর্ট'}</span>
+                </a>
+              )}
+              <button
+                type="button"
+                onClick={() => setIsTrackOpen(true)}
+                className="inline-flex items-center gap-1.5 font-semibold text-teal-700 dark:text-teal-400 hover:text-teal-800 cursor-pointer"
+              >
+                <ClipboardCheck className="w-3.5 h-3.5" />
+                <span>অর্ডার ট্র্যাক করুন</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleOpenAdmin}
+                className="font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+              >
+                অ্যাডমিন প্যানেল
+              </button>
+            </div>
+          </div>
+        </div>
+      </footer>
+
+      {/* Floating 24/7 Support Action Button */}
+      {settings.support?.enabled && (
+        <a
+          href={supportUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label={settings.support.label || '২৪/৭ সাপোর্ট'}
+          className="fixed bottom-4 right-4 z-30 min-h-[44px] px-4 py-2.5 rounded-full bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white text-xs sm:text-sm font-bold shadow-lg flex items-center gap-2 transition-transform hover:scale-[1.03]"
+        >
+          <Headphones className="w-4 h-4 shrink-0" />
+          <span>{settings.support.label || '২৪/৭ সাপোর্ট'}</span>
+        </a>
+      )}
+
+      {/* Welcome Popup for New Visitors */}
+      <WelcomePopupModal
+        isOpen={isWelcomeOpen}
+        settings={settings}
+        onClose={() => setIsWelcomeOpen(false)}
+      />
+
+      {/* Product Detail Modal */}
+      <ProductDetailModal
+        product={activeProduct}
+        onClose={() => setActiveProduct(null)}
+        onAddToCart={handleAddToCart}
+        onOrderNow={handleOrderNow}
+      />
+
+      {/* Cart Drawer */}
+      <CartDrawer
+        isOpen={isCartOpen}
+        items={cart}
+        onClose={() => setIsCartOpen(false)}
+        onUpdateQty={handleUpdateCartQty}
+        onRemoveItem={handleRemoveCartItem}
+        onClearCart={() => setCart([])}
+        onCheckout={() => {
+          setIsCartOpen(false);
+          setIsCheckoutOpen(true);
+        }}
+      />
+
+      {/* Checkout Modal */}
+      <CheckoutModal
+        isOpen={isCheckoutOpen}
+        items={cart}
+        delivery={delivery}
+        paymentMethods={paymentMethods}
+        settings={settings}
+        isAdminUnlocked={isAdminUnlocked}
+        onUpdateQty={handleUpdateCartQty}
+        onRemoveItem={handleRemoveCartItem}
+        onChangeItemSize={handleChangeCartItemSize}
+        onClose={() => setIsCheckoutOpen(false)}
+        onOrderComplete={handleOrderComplete}
+      />
+
+      {/* Customer Order Tracker Modal (zero PII, backed by Firestore) */}
+      <OrderTrackModal
+        isOpen={isTrackOpen}
+        onClose={() => setIsTrackOpen(false)}
+      />
+
+      {/* Admin Google Sign-In Modal */}
+      <AdminLoginModal
+        isOpen={isAdminLoginOpen}
+        externalError={authRejectError}
+        onSuccess={handleAdminAuthSuccess}
+        onClose={() => setIsAdminLoginOpen(false)}
+      />
+
+      {/* Protected Admin Panel — NEVER mounted for unauthorized visitors */}
+      {isAdminUnlocked && isAdminPanelOpen && isAuthorizedAdminUser(adminUser) && (
+        <AdminPanelModal
+          adminEmail={adminUser?.email || ''}
+          settings={settings}
+          categories={categories}
+          products={products}
+          paymentMethods={paymentMethods}
+          delivery={delivery}
+          ads={ads}
+          orders={adminOrders}
+          onSaveAllChanges={handleSaveAllAdminChanges}
+          onImportBackup={handleImportBackup}
+          onResetDemo={handleResetDemo}
+          onLockToHome={handleLockToHome}
+          onLogoutToHome={handleLogoutToHome}
+          onClosePanel={() => setIsAdminPanelOpen(false)}
+          onNotify={showToast}
+        />
+      )}
+
+      {/* Feedback Toast */}
+      {toastMsg && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[60] px-4 py-2.5 rounded-xl bg-slate-900 dark:bg-slate-800 border border-slate-700 text-white text-xs sm:text-sm font-medium shadow-lg flex items-center gap-2 whitespace-nowrap max-w-[92vw] truncate"
+        >
+          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          <span className="truncate">{toastMsg}</span>
+        </div>
+      )}
+    </div>
+  );
+}

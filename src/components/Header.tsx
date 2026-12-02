@@ -1,0 +1,171 @@
+import React from 'react';
+import {
+  Search,
+  ShoppingBag,
+  Lock,
+  Facebook,
+  Instagram,
+  Youtube,
+  X,
+  Sun,
+  Moon,
+} from 'lucide-react';
+import { ShopSettings } from '../types/store';
+import { StoreEmblem } from './PaymentLogos';
+
+interface HeaderProps {
+  settings: ShopSettings;
+  searchQuery: string;
+  onSearchChange: (value: string) => void;
+  cartCount: number;
+  onOpenCart: () => void;
+  onOpenAdmin: () => void;
+  isAdminUnlocked: boolean;
+  isDark: boolean;
+  onToggleTheme: () => void;
+}
+
+export const Header: React.FC<HeaderProps> = ({
+  settings,
+  searchQuery,
+  onSearchChange,
+  cartCount,
+  onOpenCart,
+  onOpenAdmin,
+  isAdminUnlocked,
+  isDark,
+  onToggleTheme,
+}) => {
+  return (
+    <header className="sticky top-0 z-40 w-full bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800 transition-colors">
+      <div className="max-w-7xl mx-auto px-3 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-5">
+        {/* Left: Store Logo & Name */}
+        <a
+          href="#top"
+          className="flex items-center gap-2.5 min-w-0 shrink-0 group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 rounded-lg"
+        >
+          {settings.logoUrl ? (
+            <img
+              src={settings.logoUrl}
+              alt={settings.shopName}
+              referrerPolicy="no-referrer"
+              className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+            />
+          ) : (
+            <StoreEmblem className="w-8 h-8 sm:w-9 sm:h-9 shrink-0" />
+          )}
+          <span className="text-base sm:text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap truncate max-w-[130px] sm:max-w-[210px] group-hover:text-teal-700 dark:group-hover:text-teal-400 transition-colors">
+            {settings.shopName}
+          </span>
+        </a>
+
+        {/* Center/Right: Desktop Search Bar */}
+        <div className="hidden md:flex flex-1 max-w-md relative">
+          <Search
+            className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+            aria-hidden="true"
+          />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => onSearchChange(e.target.value)}
+            placeholder="পণ্য খুঁজুন..."
+            aria-label="পণ্য খুঁজুন"
+            className="w-full h-10 pl-10 pr-9 text-sm bg-slate-100/90 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:bg-white dark:focus:bg-slate-800 focus:border-teal-700 dark:focus:border-teal-500 focus:ring-2 focus:ring-teal-700/15 transition-all"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => onSearchChange('')}
+              aria-label="সার্চ মুছুন"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+
+        {/* Right: Social Icons, Day/Night Toggle, Cart, Protected Admin Button */}
+        <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+          <div className="hidden lg:flex items-center gap-1 mr-1">
+            {settings.socialLinks.facebook && (
+              <a
+                href={settings.socialLinks.facebook}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="Facebook"
+                className="w-9 h-9 flex items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 hover:text-[#1877F2] hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              >
+                <Facebook className="w-4 h-4" />
+              </a>
+            )}
+            {settings.socialLinks.instagram && (
+              <a
+                href={settings.socialLinks.instagram}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="Instagram"
+                className="w-9 h-9 flex items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 hover:text-[#E4405F] hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              >
+                <Instagram className="w-4 h-4" />
+              </a>
+            )}
+            {settings.socialLinks.youtube && (
+              <a
+                href={settings.socialLinks.youtube}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="YouTube"
+                className="w-9 h-9 flex items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 hover:text-[#FF0000] hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              >
+                <Youtube className="w-4 h-4" />
+              </a>
+            )}
+          </div>
+
+          {/* Day / Night Theme Toggle Button */}
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            aria-label={isDark ? 'দিনের মোড চালু করুন' : 'রাতের মোড চালু করুন'}
+            title={isDark ? 'Day Mode' : 'Night Mode'}
+            className="min-h-[40px] min-w-[40px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-amber-300 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-medium transition-colors cursor-pointer shrink-0"
+          >
+            {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            <span className="hidden xl:inline">{isDark ? 'Day' : 'Night'}</span>
+          </button>
+
+          {/* Cart Button */}
+          <button
+            type="button"
+            onClick={onOpenCart}
+            aria-label={`কার্ট দেখুন (${cartCount}টি পণ্য)`}
+            className="relative min-h-[40px] px-3 py-2 flex items-center gap-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 focus-visible:ring-offset-2"
+          >
+            <ShoppingBag className="w-4 h-4" />
+            <span className="hidden sm:inline">কার্ট</span>
+            <span className="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-white text-teal-800 text-xs font-bold tabular-nums">
+              {cartCount}
+            </span>
+          </button>
+
+          {/* Protected Admin Login Button */}
+          <button
+            type="button"
+            onClick={onOpenAdmin}
+            title={isAdminUnlocked ? 'অ্যাডমিন প্যানেল খুলুন' : 'অ্যাডমিন লগইন'}
+            aria-label="অ্যাডমিন প্যানেল"
+            className={`min-h-[40px] min-w-[40px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 ${
+              isAdminUnlocked
+                ? 'bg-slate-900 dark:bg-teal-600 text-white border-slate-900 dark:border-teal-600'
+                : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <Lock className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">{isAdminUnlocked ? 'অ্যাডমিন' : 'লগইন'}</span>
+          </button>
+        </div>
+      </div>
+    </header>
+  );
+};

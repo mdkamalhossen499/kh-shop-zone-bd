@@ -1,0 +1,157 @@
+{
+  "entities": {
+    "StoreConfig": {
+      "title": "StoreConfig",
+      "description": "Public storefront configuration including branding, categories, delivery rules, payment methods, and ad slots.",
+      "type": "object",
+      "properties": {
+        "settings": { "type": "object", "description": "Shop branding, hero banner, support, welcome popup, and WhatsApp settings" },
+        "categories": { "type": "array", "description": "Product category names" },
+        "paymentMethods": { "type": "array", "description": "Enabled payment gateways and instructions" },
+        "delivery": { "type": "object", "description": "Delivery charges, zones, COD/advance rules, and size templates" },
+        "ads": { "type": "object", "description": "Mid-grid and bottom advertisement slot configurations" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of last update" },
+        "updatedByEmail": { "type": "string", "maxLength": 160, "description": "Email of authorized admin who updated config" }
+      },
+      "required": ["settings", "categories", "paymentMethods", "delivery", "ads", "updatedAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Catalog product item visible on the public storefront.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "price": { "type": "number" },
+        "oldPrice": { "type": "number" },
+        "image": { "type": "string", "maxLength": 600000 },
+        "description": { "type": "string", "maxLength": 10000 },
+        "inStock": { "type": "boolean" },
+        "label": { "type": "string", "maxLength": 80 },
+        "sizes": { "type": "array" },
+        "sortOrder": { "type": "number" },
+        "isPublic": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "category", "price", "image", "description", "inStock", "updatedAt"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Customer order containing PII, readable and editable only by authorized admins.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "serverCreatedAt": { "type": "string", "format": "date-time" },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "customerPhone": { "type": "string", "minLength": 6, "maxLength": 30 },
+        "customerAddress": { "type": "string", "minLength": 3, "maxLength": 500 },
+        "deliveryZone": { "type": "string", "enum": ["inside_dhaka", "outside_dhaka"] },
+        "deliveryCharge": { "type": "number" },
+        "subtotal": { "type": "number" },
+        "total": { "type": "number" },
+        "paymentMode": { "type": "string", "enum": ["full_online", "advance_delivery", "cod"] },
+        "paidAmount": { "type": "number" },
+        "dueAmount": { "type": "number" },
+        "paymentMethodId": { "type": "string", "enum": ["bkash", "nagad", "rocket", "visa", "mastercard", "cod"] },
+        "paymentMethodName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "senderNumber": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "transactionId": { "type": "string", "minLength": 1, "maxLength": 30 },
+        "paymentScreenshot": { "type": "string", "maxLength": 650000 },
+        "status": { "type": "string", "enum": ["Pending", "Confirmed", "Shipped", "Delivered", "Returned", "Cancelled"] },
+        "phoneHash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "items": { "type": "array" }
+      },
+      "required": [
+        "id",
+        "createdAt",
+        "serverCreatedAt",
+        "customerName",
+        "customerPhone",
+        "customerAddress",
+        "deliveryZone",
+        "deliveryCharge",
+        "subtotal",
+        "total",
+        "paymentMode",
+        "paidAmount",
+        "dueAmount",
+        "paymentMethodId",
+        "paymentMethodName",
+        "senderNumber",
+        "transactionId",
+        "status",
+        "phoneHash",
+        "items"
+      ]
+    },
+    "OrderSummary": {
+      "title": "OrderSummary",
+      "description": "Non-PII public order tracking summary matched by Order ID.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "serverCreatedAt": { "type": "string", "format": "date-time" },
+        "status": { "type": "string", "enum": ["Pending", "Confirmed", "Shipped", "Delivered", "Returned", "Cancelled"] },
+        "total": { "type": "number" },
+        "paymentMethodName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "phoneHash": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+      },
+      "required": ["id", "createdAt", "serverCreatedAt", "status", "total", "paymentMethodName", "phoneHash"]
+    },
+    "ParcelStats": {
+      "title": "ParcelStats",
+      "description": "Non-PII parcel and return history keyed by SHA-256 hash of normalized phone number.",
+      "type": "object",
+      "properties": {
+        "phoneHash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "totalOrders": { "type": "integer" },
+        "deliveredCount": { "type": "integer" },
+        "returnedCount": { "type": "integer" },
+        "cancelledCount": { "type": "integer" },
+        "inProgressCount": { "type": "integer" },
+        "recentOrders": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["phoneHash", "totalOrders", "deliveredCount", "returnedCount", "cancelledCount", "inProgressCount", "recentOrders", "updatedAt"]
+    },
+    "UsedTrxId": {
+      "title": "UsedTrxId",
+      "description": "Non-PII registry preventing duplicate transaction ID reuse across orders.",
+      "type": "object",
+      "properties": {
+        "trxId": { "type": "string", "minLength": 8, "maxLength": 15, "pattern": "^[A-Z0-9]{8,15}$" },
+        "usedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["trxId", "usedAt"]
+    }
+  },
+  "firestore": {
+    "/storeConfig/{configId}": {
+      "schema": { "$ref": "#/entities/StoreConfig" },
+      "description": "Public storefront configuration document (`main`)."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Catalog products collection."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Customer orders containing PII; strictly accessible to authorized admins only."
+    },
+    "/orderSummaries/{orderId}": {
+      "schema": { "$ref": "#/entities/OrderSummary" },
+      "description": "Non-PII order status summaries for Order ID tracking."
+    },
+    "/parcelStats/{phoneHash}": {
+      "schema": { "$ref": "#/entities/ParcelStats" },
+      "description": "Non-PII parcel delivery/return history keyed by SHA-256 phone hash."
+    },
+    "/usedTrxIds/{trxId}": {
+      "schema": { "$ref": "#/entities/UsedTrxId" },
+      "description": "Non-PII transaction ID uniqueness registry."
+    }
+  }
+}

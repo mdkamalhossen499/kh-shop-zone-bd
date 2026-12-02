@@ -1,0 +1,284 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Global Helpers
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidPhoneHash(hash) {
+      return hash is string && hash.size() == 64 && hash.matches('^[a-f0-9]{64}$');
+    }
+
+    function isValidTrxDocId(trxId) {
+      return trxId is string && trxId.size() >= 8 && trxId.size() <= 15 && trxId.matches('^[A-Z0-9]{8,15}$');
+    }
+
+    // Strictly restricted to the two authorized verified admin Gmail accounts
+    function isAdmin() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && (
+          request.auth.token.email.lower() == 'khshopzone@gmail.com'
+          || request.auth.token.email.lower() == 'hossenmdkamalhossen499@gmail.com'
+        );
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidStoreConfig(data) {
+      return data.keys().hasAll(['settings', 'categories', 'paymentMethods', 'delivery', 'ads', 'updatedAt'])
+        && data.keys().hasOnly(['settings', 'categories', 'paymentMethods', 'delivery', 'ads', 'updatedAt', 'updatedByEmail'])
+        && data.settings is map
+        && data.settings.shopName is string
+        && data.settings.shopName.size() >= 1
+        && data.settings.shopName.size() <= 120
+        && data.categories is list
+        && data.categories.size() <= 60
+        && (data.categories.size() == 0 || data.categories[0] is string)
+        && data.paymentMethods is list
+        && data.paymentMethods.size() <= 10
+        && (data.paymentMethods.size() == 0 || data.paymentMethods[0] is map)
+        && data.delivery is map
+        && data.ads is map
+        && data.updatedAt == request.time
+        && (!('updatedByEmail' in data) || (data.updatedByEmail is string && data.updatedByEmail.size() <= 160));
+    }
+
+    function isValidProduct(data, productId) {
+      return data.keys().hasAll(['id', 'name', 'category', 'price', 'image', 'description', 'inStock', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'category', 'price', 'oldPrice', 'image', 'description', 'inStock', 'label', 'sizes', 'sortOrder', 'isPublic', 'updatedAt'])
+        && data.id is string
+        && data.id == productId
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 200
+        && data.category is string
+        && data.category.size() >= 1
+        && data.category.size() <= 100
+        && data.price is number
+        && data.price >= 0
+        && (!('oldPrice' in data) || data.oldPrice == null || (data.oldPrice is number && data.oldPrice >= 0))
+        && data.image is string
+        && data.image.size() <= 600000
+        && data.description is string
+        && data.description.size() <= 10000
+        && data.inStock is bool
+        && (!('isPublic' in data) || data.isPublic is bool)
+        && (!('label' in data) || (data.label is string && data.label.size() <= 80))
+        && (!('sizes' in data) || (data.sizes is list && data.sizes.size() <= 25 && (data.sizes.size() == 0 || data.sizes[0] is string)))
+        && (!('sortOrder' in data) || data.sortOrder is number)
+        && data.updatedAt == request.time;
+    }
+
+    function isValidOrderShape(data, orderId) {
+      return data.keys().hasAll([
+          'id', 'createdAt', 'serverCreatedAt', 'customerName', 'customerPhone',
+          'customerAddress', 'deliveryZone', 'deliveryCharge', 'subtotal', 'total',
+          'paymentMode', 'paidAmount', 'dueAmount', 'paymentMethodId', 'paymentMethodName',
+          'senderNumber', 'transactionId', 'status', 'phoneHash', 'items'
+        ])
+        && data.keys().hasOnly([
+          'id', 'createdAt', 'serverCreatedAt', 'customerName', 'customerPhone',
+          'customerAddress', 'deliveryZone', 'deliveryCharge', 'subtotal', 'total',
+          'paymentMode', 'paidAmount', 'dueAmount', 'paymentMethodId', 'paymentMethodName',
+          'senderNumber', 'transactionId', 'paymentScreenshot', 'status', 'phoneHash', 'items'
+        ])
+        && data.id is string
+        && data.id == orderId
+        && data.createdAt is string
+        && data.createdAt.size() >= 10
+        && data.createdAt.size() <= 64
+        && data.customerName is string
+        && data.customerName.size() >= 1
+        && data.customerName.size() <= 120
+        && data.customerPhone is string
+        && data.customerPhone.size() >= 6
+        && data.customerPhone.size() <= 30
+        && data.customerAddress is string
+        && data.customerAddress.size() >= 3
+        && data.customerAddress.size() <= 500
+        && data.deliveryZone in ['inside_dhaka', 'outside_dhaka']
+        && data.deliveryCharge is number && data.deliveryCharge >= 0
+        && data.subtotal is number && data.subtotal >= 0
+        && data.total is number && data.total >= 0
+        && data.paymentMode in ['full_online', 'advance_delivery', 'cod']
+        && data.paidAmount is number && data.paidAmount >= 0
+        && data.dueAmount is number && data.dueAmount >= 0
+        && data.paymentMethodId in ['bkash', 'nagad', 'rocket', 'visa', 'mastercard', 'cod']
+        && data.paymentMethodName is string && data.paymentMethodName.size() >= 1 && data.paymentMethodName.size() <= 120
+        && data.senderNumber is string && data.senderNumber.size() >= 1 && data.senderNumber.size() <= 60
+        && data.transactionId is string && data.transactionId.size() >= 1 && data.transactionId.size() <= 30
+        && (!('paymentScreenshot' in data) || (data.paymentScreenshot is string && data.paymentScreenshot.size() <= 650000))
+        && data.status in ['Pending', 'Confirmed', 'Shipped', 'Delivered', 'Returned', 'Cancelled']
+        && isValidPhoneHash(data.phoneHash)
+        && data.items is list
+        && data.items.size() >= 1
+        && data.items.size() <= 50
+        && data.items[0] is map;
+    }
+
+    function isValidOrderSummaryShape(data, orderId) {
+      return data.keys().hasAll(['id', 'createdAt', 'serverCreatedAt', 'status', 'total', 'paymentMethodName', 'phoneHash'])
+        && data.keys().hasOnly(['id', 'createdAt', 'serverCreatedAt', 'status', 'total', 'paymentMethodName', 'phoneHash'])
+        && data.id is string
+        && data.id == orderId
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.status in ['Pending', 'Confirmed', 'Shipped', 'Delivered', 'Returned', 'Cancelled']
+        && data.total is number && data.total >= 0
+        && data.paymentMethodName is string && data.paymentMethodName.size() >= 1 && data.paymentMethodName.size() <= 120
+        && isValidPhoneHash(data.phoneHash);
+    }
+
+    function isValidParcelStatsShape(data, phoneHash) {
+      return data.keys().hasAll(['phoneHash', 'totalOrders', 'deliveredCount', 'returnedCount', 'cancelledCount', 'inProgressCount', 'recentOrders', 'updatedAt'])
+        && data.keys().hasOnly(['phoneHash', 'totalOrders', 'deliveredCount', 'returnedCount', 'cancelledCount', 'inProgressCount', 'recentOrders', 'updatedAt'])
+        && isValidPhoneHash(data.phoneHash)
+        && data.phoneHash == phoneHash
+        && data.totalOrders is int && data.totalOrders >= 0
+        && data.deliveredCount is int && data.deliveredCount >= 0
+        && data.returnedCount is int && data.returnedCount >= 0
+        && data.cancelledCount is int && data.cancelledCount >= 0
+        && data.inProgressCount is int && data.inProgressCount >= 0
+        && data.recentOrders is list
+        && data.recentOrders.size() <= 15
+        && (data.recentOrders.size() == 0 || data.recentOrders[0] is map)
+        && data.updatedAt == request.time;
+    }
+
+    // 4. Collection Match Blocks
+
+    // Connection validation probe (used at app startup)
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // Public Store Configuration (`storeConfig/main`)
+    match /storeConfig/{configId} {
+      allow get: if isValidId(configId) && configId == 'main';
+      allow list: if false;
+      allow create: if isAdmin() && isValidId(configId) && configId == 'main' && isValidStoreConfig(incoming());
+      allow update: if isAdmin()
+        && isValidId(configId)
+        && configId == 'main'
+        && isValidStoreConfig(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['settings', 'categories', 'paymentMethods', 'delivery', 'ads', 'updatedAt', 'updatedByEmail']);
+      allow delete: if false;
+    }
+
+    // Public Product Catalog (`products/{productId}`)
+    match /products/{productId} {
+      allow get: if isValidId(productId);
+      allow list: if resource.data.price >= 0;
+      allow create: if isAdmin() && isValidId(productId) && isValidProduct(incoming(), productId);
+      allow update: if isAdmin()
+        && isValidId(productId)
+        && isValidProduct(incoming(), productId)
+        && incoming().id == existing().id
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'price', 'oldPrice', 'image', 'description', 'inStock', 'label', 'sizes', 'sortOrder', 'isPublic', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(productId);
+    }
+
+    // Full Customer Orders with PII — strictly isolated to authorized Admins for read/update/delete
+    match /orders/{orderId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(orderId)
+        && isValidOrderShape(incoming(), orderId)
+        && incoming().serverCreatedAt == request.time
+        && (isAdmin() || incoming().status == 'Pending')
+        && existsAfter(/databases/$(database)/documents/orderSummaries/$(orderId));
+      allow update: if isAdmin()
+        && isValidId(orderId)
+        && isValidOrderShape(incoming(), orderId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().serverCreatedAt == existing().serverCreatedAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+      allow delete: if isAdmin() && isValidId(orderId);
+    }
+
+    // Non-PII Order Summaries for Order ID Tracking
+    match /orderSummaries/{orderId} {
+      allow get: if isValidId(orderId);
+      allow list: if isAdmin();
+      allow create: if isValidId(orderId)
+        && isValidOrderSummaryShape(incoming(), orderId)
+        && incoming().serverCreatedAt == request.time
+        && (isAdmin() || incoming().status == 'Pending')
+        && existsAfter(/databases/$(database)/documents/orders/$(orderId));
+      allow update: if isAdmin()
+        && isValidId(orderId)
+        && isValidOrderSummaryShape(incoming(), orderId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().serverCreatedAt == existing().serverCreatedAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+      allow delete: if isAdmin() && isValidId(orderId);
+    }
+
+    // Non-PII Parcel & Return Stats keyed by SHA-256 phone hash
+    match /parcelStats/{phoneHash} {
+      allow get: if isValidPhoneHash(phoneHash);
+      allow list: if isAdmin();
+      allow create: if isValidPhoneHash(phoneHash)
+        && isValidParcelStatsShape(incoming(), phoneHash)
+        && (
+          isAdmin()
+          || (
+            incoming().totalOrders == 1
+            && incoming().inProgressCount == 1
+            && incoming().deliveredCount == 0
+            && incoming().returnedCount == 0
+            && incoming().cancelledCount == 0
+            && incoming().recentOrders.size() == 1
+          )
+        );
+      allow update: if isValidPhoneHash(phoneHash)
+        && isValidParcelStatsShape(incoming(), phoneHash)
+        && incoming().phoneHash == existing().phoneHash
+        && (
+          isAdmin()
+          || (
+            incoming().totalOrders == existing().totalOrders + 1
+            && incoming().inProgressCount == existing().inProgressCount + 1
+            && incoming().deliveredCount == existing().deliveredCount
+            && incoming().returnedCount == existing().returnedCount
+            && incoming().cancelledCount == existing().cancelledCount
+            && incoming().diff(existing()).affectedKeys().hasOnly(['totalOrders', 'inProgressCount', 'recentOrders', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidPhoneHash(phoneHash);
+    }
+
+    // Non-PII Transaction ID Uniqueness Registry
+    match /usedTrxIds/{trxId} {
+      allow get: if isValidTrxDocId(trxId);
+      allow list: if false;
+      allow create: if isValidTrxDocId(trxId)
+        && incoming().keys().hasAll(['trxId', 'usedAt'])
+        && incoming().keys().hasOnly(['trxId', 'usedAt'])
+        && incoming().trxId == trxId
+        && incoming().usedAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidTrxDocId(trxId);
+    }
+  }
+}
