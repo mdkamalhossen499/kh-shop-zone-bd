@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import { Package, RefreshCw } from 'lucide-react';
 
 interface SafeProductImageProps {
@@ -11,6 +11,8 @@ interface SafeProductImageProps {
   fallbackLabel?: string;
   showRetryButton?: boolean;
   loading?: 'eager' | 'lazy';
+  decoding?: 'async' | 'sync' | 'auto';
+  fetchPriority?: 'high' | 'low' | 'auto';
 }
 
 export const SafeProductImage: React.FC<SafeProductImageProps> = ({
@@ -22,19 +24,33 @@ export const SafeProductImage: React.FC<SafeProductImageProps> = ({
   fallbackIconSize = 'md',
   fallbackLabel,
   showRetryButton = false,
-  loading = 'lazy',
+  loading = 'eager',
+  decoding = 'async',
+  fetchPriority,
 }) => {
+  const trimmedSrc = (src || '').trim();
+  const isDataUrl = trimmedSrc.startsWith('data:');
+
+  const imgRef = useRef<HTMLImageElement | null>(null);
   const [imgError, setImgError] = useState(false);
-  const [isLoaded, setIsLoaded] = useState(false);
+  const [isLoaded, setIsLoaded] = useState(() => isDataUrl);
   const [retryNonce, setRetryNonce] = useState(0);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setImgError(false);
-    setIsLoaded(false);
     setRetryNonce(0);
-  }, [src]);
+    if (isDataUrl) {
+      setIsLoaded(true);
+      return;
+    }
+    const el = imgRef.current;
+    if (el && el.complete && el.naturalWidth > 0) {
+      setIsLoaded(true);
+    } else {
+      setIsLoaded(false);
+    }
+  }, [trimmedSrc, isDataUrl]);
 
-  const trimmedSrc = (src || '').trim();
   const effectiveSrc =
     retryNonce > 0 && /^https?:\/\//i.test(trimmedSrc)
       ? `${trimmedSrc}${trimmedSrc.includes('?') ? '&' : '?'}_r=${retryNonce}`
@@ -80,27 +96,25 @@ export const SafeProductImage: React.FC<SafeProductImageProps> = ({
   }
 
   return (
-    <div className={`relative ${className} overflow-hidden flex items-center justify-center`}>
-      {!isLoaded && (
-        <div
-          aria-hidden="true"
-          className="absolute inset-0 bg-slate-100 dark:bg-slate-800 animate-pulse"
-        />
-      )}
+    <div
+      className={`relative ${className} overflow-hidden flex items-center justify-center ${
+        !isLoaded && !isDataUrl ? 'bg-slate-100/80 dark:bg-slate-800/80' : ''
+      }`}
+    >
       <img
-        key={`${trimmedSrc.slice(0, 64)}_${retryNonce}`}
+        ref={imgRef}
+        key={retryNonce > 0 ? `${trimmedSrc.slice(0, 48)}_${retryNonce}` : undefined}
         src={effectiveSrc}
         alt={alt}
         referrerPolicy="no-referrer"
         loading={loading}
-        decoding="async"
+        decoding={decoding}
+        fetchPriority={fetchPriority}
         onLoad={() => setIsLoaded(true)}
         onError={() => setImgError(true)}
         className={`w-full h-full ${
           fit === 'cover' ? 'object-cover' : 'object-contain'
-        } object-center transition-opacity duration-200 ${
-          isLoaded ? 'opacity-100' : 'opacity-0'
-        } ${imgClassName}`}
+        } object-center ${imgClassName}`}
       />
     </div>
   );

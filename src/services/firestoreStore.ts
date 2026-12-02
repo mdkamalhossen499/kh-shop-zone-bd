@@ -130,39 +130,46 @@ export function writeCachedProducts(products: Product[]): void {
   try {
     window.localStorage.setItem(PRODUCTS_CACHE_KEY, JSON.stringify(products));
   } catch {
-    // Fallback if storage quota is tight due to many inline variant images: keep compact images first
+    // Tier 1 fallback: ALWAYS preserve every cover p.image for 0ms homepage cards; strip inline variant data URLs
     try {
-      const compact = products.map((p) => ({
+      const coversPreserved = products.map((p) => ({
         ...p,
-        image:
-          p.image && p.image.startsWith('data:') && p.image.length > 90000
-            ? ''
-            : p.image,
         variants: Array.isArray(p.variants)
           ? p.variants.map((v) => ({
               ...v,
-              image:
-                v.image && v.image.startsWith('data:') && v.image.length > 60000
-                  ? ''
-                  : v.image,
+              image: v.image?.startsWith('data:') ? '' : v.image,
             }))
           : undefined,
       }));
-      window.localStorage.setItem(PRODUCTS_CACHE_KEY, JSON.stringify(compact));
+      window.localStorage.setItem(PRODUCTS_CACHE_KEY, JSON.stringify(coversPreserved));
     } catch {
-      // Final fallback: strip all inline data URLs cleanly
+      // Tier 2 fallback: preserve cover p.image for as many products as fit within a ~3.2MB quota budget
       try {
-        const metaOnly = products.map((p) => ({
-          ...p,
-          image: p.image?.startsWith('data:') ? '' : p.image,
-          variants: Array.isArray(p.variants)
-            ? p.variants.map((v) => ({
-                ...v,
-                image: v.image?.startsWith('data:') ? '' : v.image,
-              }))
-            : undefined,
-        }));
-        window.localStorage.setItem(PRODUCTS_CACHE_KEY, JSON.stringify(metaOnly));
+        let usedChars = 0;
+        const COVER_CHAR_BUDGET = 3200000;
+        const budgeted = products.map((p) => {
+          const img = p.image || '';
+          const isData = img.startsWith('data:');
+          let keptCover = img;
+          if (isData) {
+            if (usedChars + img.length <= COVER_CHAR_BUDGET) {
+              usedChars += img.length;
+            } else {
+              keptCover = '';
+            }
+          }
+          return {
+            ...p,
+            image: keptCover,
+            variants: Array.isArray(p.variants)
+              ? p.variants.map((v) => ({
+                  ...v,
+                  image: v.image?.startsWith('data:') ? '' : v.image,
+                }))
+              : undefined,
+          };
+        });
+        window.localStorage.setItem(PRODUCTS_CACHE_KEY, JSON.stringify(budgeted));
       } catch {
         // Ignore storage quota or private mode errors silently
       }
@@ -724,9 +731,9 @@ export async function saveAllAdminChangesToFirestore(
         rawVariants.filter((v) => v.image.startsWith('data:image/')).length;
       const perImageBudget =
         totalDataSlots > 0
-          ? Math.max(45000, Math.min(380000, Math.floor(680000 / totalDataSlots)))
-          : 380000;
-      const targetDim = rawVariants.length > 2 ? 760 : 960;
+          ? Math.max(45000, Math.min(140000, Math.floor(600000 / totalDataSlots)))
+          : 140000;
+      const targetDim = 760;
 
       const compressedVariants = await Promise.all(
         rawVariants.map(async (v) => ({

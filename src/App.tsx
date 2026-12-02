@@ -941,6 +941,7 @@ export default function App() {
                     <ProductCard
                       key={product.id}
                       product={product}
+                      priority
                       onViewDetails={(p) => {
                         setActiveProductAction('details');
                         setActiveProduct(p);

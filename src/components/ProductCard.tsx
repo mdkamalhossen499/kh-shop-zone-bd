@@ -6,6 +6,7 @@ import { SafeProductImage } from './SafeProductImage';
 
 interface ProductCardProps {
   product: Product;
+  priority?: boolean;
   onViewDetails: (product: Product) => void;
   onAddToCart: (product: Product, selectedSize?: string) => void;
   onOrderNow: (product: Product, selectedSize?: string) => void;
@@ -13,6 +14,7 @@ interface ProductCardProps {
 
 export const ProductCard: React.FC<ProductCardProps> = ({
   product,
+  priority = false,
   onViewDetails,
   onAddToCart,
   onOrderNow,
@@ -48,6 +50,9 @@ export const ProductCard: React.FC<ProductCardProps> = ({
           src={product.image}
           alt={product.name}
           fit="contain"
+          loading="eager"
+          decoding="async"
+          fetchPriority={priority ? 'high' : 'auto'}
           fallbackLabel={product.name}
           showRetryButton
           imgClassName="p-1.5 group-hover:scale-[1.03] transition-transform duration-300"

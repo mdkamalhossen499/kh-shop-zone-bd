@@ -247,9 +247,9 @@ function renderImageElementToBestDataUrl(
 
 export function compressImageToDataUrl(
   file: File,
-  maxDimension = 960,
-  quality = 0.84,
-  maxDataUrlLength = 380000
+  maxDimension = 760,
+  quality = 0.78,
+  maxDataUrlLength = 140000
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -280,8 +280,8 @@ export function compressImageToDataUrl(
 
 export function recompressDataUrlToFit(
   dataUrl: string,
-  maxDataUrlLength = 380000,
-  maxDimension = 960
+  maxDataUrlLength = 140000,
+  maxDimension = 760
 ): Promise<string> {
   if (
     !dataUrl ||
