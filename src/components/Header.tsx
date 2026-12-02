@@ -1,8 +1,8 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Search,
   ShoppingBag,
-  Lock,
+  ShieldCheck,
   Facebook,
   Instagram,
   Youtube,
@@ -15,6 +15,7 @@ import { StoreEmblem } from './PaymentLogos';
 
 interface HeaderProps {
   settings: ShopSettings;
+  isStoreLoaded: boolean;
   searchQuery: string;
   onSearchChange: (value: string) => void;
   cartCount: number;
@@ -27,6 +28,7 @@ interface HeaderProps {
 
 export const Header: React.FC<HeaderProps> = ({
   settings,
+  isStoreLoaded,
   searchQuery,
   onSearchChange,
   cartCount,
@@ -36,28 +38,45 @@ export const Header: React.FC<HeaderProps> = ({
   isDark,
   onToggleTheme,
 }) => {
+  const [logoBroken, setLogoBroken] = useState(false);
+
+  useEffect(() => {
+    setLogoBroken(false);
+  }, [settings.logoUrl]);
+
   return (
     <header className="sticky top-0 z-40 w-full bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800 transition-colors">
       <div className="max-w-7xl mx-auto px-3 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-5">
-        {/* Left: Store Logo & Name */}
-        <a
-          href="#top"
-          className="flex items-center gap-2.5 min-w-0 shrink-0 group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 rounded-lg"
-        >
-          {settings.logoUrl ? (
-            <img
-              src={settings.logoUrl}
-              alt={settings.shopName}
-              referrerPolicy="no-referrer"
-              className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0"
-            />
-          ) : (
-            <StoreEmblem className="w-8 h-8 sm:w-9 sm:h-9 shrink-0" />
-          )}
-          <span className="text-base sm:text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap truncate max-w-[130px] sm:max-w-[210px] group-hover:text-teal-700 dark:group-hover:text-teal-400 transition-colors">
-            {settings.shopName}
-          </span>
-        </a>
+        {/* Left: Store Logo & Name (loading skeleton until Firestore config arrives) */}
+        {!isStoreLoaded ? (
+          <div
+            className="flex items-center gap-2.5 min-w-0 shrink-0"
+            aria-label="স্টোর ব্র্যান্ডিং লোড হচ্ছে"
+          >
+            <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg bg-slate-200 dark:bg-slate-800 animate-pulse shrink-0" />
+            <div className="h-5 w-28 sm:w-36 rounded-md bg-slate-200 dark:bg-slate-800 animate-pulse" />
+          </div>
+        ) : (
+          <a
+            href="#top"
+            className="flex items-center gap-2.5 min-w-0 shrink-0 group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 rounded-lg"
+          >
+            {settings.logoUrl && !logoBroken ? (
+              <img
+                src={settings.logoUrl}
+                alt={settings.shopName || 'Store Logo'}
+                referrerPolicy="no-referrer"
+                onError={() => setLogoBroken(true)}
+                className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg object-contain bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shrink-0"
+              />
+            ) : (
+              <StoreEmblem className="w-8 h-8 sm:w-9 sm:h-9 shrink-0" />
+            )}
+            <span className="text-base sm:text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap truncate max-w-[140px] sm:max-w-[220px] group-hover:text-teal-700 dark:group-hover:text-teal-400 transition-colors">
+              {settings.shopName || 'অনলাইন স্টোর'}
+            </span>
+          </a>
+        )}
 
         {/* Center/Right: Desktop Search Bar */}
         <div className="hidden md:flex flex-1 max-w-md relative">
@@ -85,7 +104,7 @@ export const Header: React.FC<HeaderProps> = ({
           )}
         </div>
 
-        {/* Right: Social Icons, Day/Night Toggle, Cart, Protected Admin Button */}
+        {/* Right: Social Icons, Day/Night Toggle, Cart */}
         <div className="flex items-center gap-1 sm:gap-2 shrink-0">
           <div className="hidden lg:flex items-center gap-1 mr-1">
             {settings.socialLinks.facebook && (
@@ -149,21 +168,19 @@ export const Header: React.FC<HeaderProps> = ({
             </span>
           </button>
 
-          {/* Protected Admin Login Button */}
-          <button
-            type="button"
-            onClick={onOpenAdmin}
-            title={isAdminUnlocked ? 'অ্যাডমিন প্যানেল খুলুন' : 'অ্যাডমিন লগইন'}
-            aria-label="অ্যাডমিন প্যানেল"
-            className={`min-h-[40px] min-w-[40px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 ${
-              isAdminUnlocked
-                ? 'bg-slate-900 dark:bg-teal-600 text-white border-slate-900 dark:border-teal-600'
-                : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white'
-            }`}
-          >
-            <Lock className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">{isAdminUnlocked ? 'অ্যাডমিন' : 'লগইন'}</span>
-          </button>
+          {/* Admin Panel Return Shortcut — rendered ONLY when verified admin is unlocked */}
+          {isAdminUnlocked && (
+            <button
+              type="button"
+              onClick={onOpenAdmin}
+              title="অ্যাডমিন প্যানেল খুলুন"
+              aria-label="অ্যাডমিন প্যানেল"
+              className="min-h-[40px] min-w-[40px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 bg-slate-900 dark:bg-teal-600 text-white border-slate-900 dark:border-teal-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900"
+            >
+              <ShieldCheck className="w-4 h-4" />
+              <span className="hidden sm:inline">অ্যাডমিন</span>
+            </button>
+          )}
         </div>
       </div>
     </header>

@@ -68,6 +68,70 @@ export interface ParcelStatsDoc {
   }>;
 }
 
+const STORE_CONFIG_CACHE_KEY = 'kh_public_store_config_cache_v1';
+const PRODUCTS_CACHE_KEY = 'kh_public_products_cache_v1';
+
+export function readCachedStoreConfig(): StoreConfigDoc | null {
+  if (typeof window === 'undefined' || !window.localStorage) return null;
+  try {
+    const raw = window.localStorage.getItem(STORE_CONFIG_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoreConfigDoc>;
+    if (!parsed || !parsed.settings || typeof parsed.settings.shopName !== 'string') {
+      return null;
+    }
+    return {
+      settings: mergeSettingsWithDefaults(parsed.settings),
+      categories: Array.isArray(parsed.categories) ? parsed.categories : [],
+      paymentMethods: Array.isArray(parsed.paymentMethods)
+        ? parsed.paymentMethods
+        : DEFAULT_PAYMENT_METHODS,
+      delivery: { ...DEFAULT_DELIVERY_CONFIG, ...(parsed.delivery || {}) },
+      ads: {
+        mid_grid: { ...DEFAULT_ADS.mid_grid, ...(parsed.ads?.mid_grid || {}) },
+        bottom: { ...DEFAULT_ADS.bottom, ...(parsed.ads?.bottom || {}) },
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeCachedStoreConfig(data: StoreConfigDoc | null): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    if (!data) {
+      window.localStorage.removeItem(STORE_CONFIG_CACHE_KEY);
+      return;
+    }
+    window.localStorage.setItem(STORE_CONFIG_CACHE_KEY, JSON.stringify(data));
+  } catch {
+    // Ignore storage quota or private mode errors silently
+  }
+}
+
+export function readCachedProducts(): Product[] | null {
+  if (typeof window === 'undefined' || !window.localStorage) return null;
+  try {
+    const raw = window.localStorage.getItem(PRODUCTS_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+    return parsed as Product[];
+  } catch {
+    return null;
+  }
+}
+
+export function writeCachedProducts(products: Product[]): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(PRODUCTS_CACHE_KEY, JSON.stringify(products));
+  } catch {
+    // Ignore storage quota or private mode errors silently
+  }
+}
+
 export async function hashNormalizedPhone(rawPhone: string): Promise<string> {
   const normalized = normalizeBDPhone(rawPhone) || 'empty';
   const input = `kh_phone_v1:${normalized}`;

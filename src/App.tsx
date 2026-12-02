@@ -6,7 +6,6 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Headphones,
-  Loader2,
 } from 'lucide-react';
 import { onAuthStateChanged, signOut, User } from 'firebase/auth';
 import {
@@ -35,11 +34,15 @@ import {
   testFirestoreConnection,
 } from './firebase';
 import {
+  readCachedProducts,
+  readCachedStoreConfig,
   saveAllAdminChangesToFirestore,
   seedInitialStoreToFirestore,
   subscribeToAdminOrders,
   subscribeToProducts,
   subscribeToPublicStoreConfig,
+  writeCachedProducts,
+  writeCachedStoreConfig,
 } from './services/firestoreStore';
 import { Header } from './components/Header';
 import { HeroBanner } from './components/HeroBanner';
@@ -54,21 +57,76 @@ import { AdminPanelModal } from './components/AdminPanelModal';
 import { WelcomePopupModal } from './components/WelcomePopupModal';
 import { PaymentLogo } from './components/PaymentLogos';
 
+const SECRET_ADMIN_HASH = '#kh-admin-2026';
+
+const INITIAL_SHELL_SETTINGS: ShopSettings = {
+  shopName: '',
+  tagline: '',
+  logoUrl: '',
+  heroBannerUrl: '',
+  heroBadgeText: '',
+  heroCtaText: '',
+  whatsappNumber: '',
+  autoNotifyWhatsappOnOrder: false,
+  footerText: '',
+  socialLinks: {
+    facebook: '',
+    instagram: '',
+    youtube: '',
+  },
+  welcomePopup: {
+    enabled: false,
+    title: '',
+    message: '',
+    buttonText: '',
+  },
+  support: {
+    enabled: false,
+    label: '',
+    phone: '',
+    customLink: '',
+  },
+};
+
+const INITIAL_SHELL_ADS: { mid_grid: AdSlotConfig; bottom: AdSlotConfig } = {
+  mid_grid: { ...DEFAULT_ADS.mid_grid, enabled: false, imageUrl: '' },
+  bottom: { ...DEFAULT_ADS.bottom, enabled: false, imageUrl: '' },
+};
+
 export default function App() {
-  // Live Storefront State backed directly by Firebase Firestore (zero localStorage)
-  const [settings, setSettings] = useState<ShopSettings>(DEFAULT_SHOP_SETTINGS);
-  const [categories, setCategories] = useState<string[]>(DEFAULT_CATEGORIES);
-  const [products, setProducts] = useState<Product[]>(DEFAULT_PRODUCTS);
-  const [paymentMethods, setPaymentMethods] = useState<PaymentMethodConfig[]>(
-    DEFAULT_PAYMENT_METHODS
+  // Instant 0ms hydration from non-PII localStorage cache, silently synced by Firestore in background
+  const initialCachedConfig = useMemo(() => readCachedStoreConfig(), []);
+  const initialCachedProducts = useMemo(() => readCachedProducts(), []);
+
+  const [settings, setSettings] = useState<ShopSettings>(
+    () => initialCachedConfig?.settings ?? INITIAL_SHELL_SETTINGS
   );
-  const [delivery, setDelivery] = useState<DeliveryConfig>(DEFAULT_DELIVERY_CONFIG);
-  const [ads, setAds] = useState<{ mid_grid: AdSlotConfig; bottom: AdSlotConfig }>(DEFAULT_ADS);
+  const [categories, setCategories] = useState<string[]>(
+    () => initialCachedConfig?.categories ?? []
+  );
+  const [products, setProducts] = useState<Product[]>(
+    () => initialCachedProducts ?? []
+  );
+  const [paymentMethods, setPaymentMethods] = useState<PaymentMethodConfig[]>(
+    () => initialCachedConfig?.paymentMethods ?? DEFAULT_PAYMENT_METHODS
+  );
+  const [delivery, setDelivery] = useState<DeliveryConfig>(
+    () => initialCachedConfig?.delivery ?? DEFAULT_DELIVERY_CONFIG
+  );
+  const [ads, setAds] = useState<{ mid_grid: AdSlotConfig; bottom: AdSlotConfig }>(
+    () => initialCachedConfig?.ads ?? INITIAL_SHELL_ADS
+  );
   const [adminOrders, setAdminOrders] = useState<Order[]>([]);
 
-  const [storeConfigLoaded, setStoreConfigLoaded] = useState(false);
-  const [storeExistsInDb, setStoreExistsInDb] = useState<boolean | null>(null);
-  const [productsLoaded, setProductsLoaded] = useState(false);
+  const [storeConfigLoaded, setStoreConfigLoaded] = useState<boolean>(
+    () => Boolean(initialCachedConfig)
+  );
+  const [storeExistsInDb, setStoreExistsInDb] = useState<boolean | null>(
+    () => (initialCachedConfig ? true : null)
+  );
+  const [productsLoaded, setProductsLoaded] = useState<boolean>(
+    () => initialCachedProducts !== null
+  );
 
   // Cart & Day/Night Theme State (in-memory React state, zero localStorage)
   const [cart, setCart] = useState<CartItem[]>([]);
@@ -92,6 +150,7 @@ export default function App() {
   const [isAdminPanelOpen, setIsAdminPanelOpen] = useState(false);
   const [authRejectError, setAuthRejectError] = useState('');
   const seededOnceRef = useRef(false);
+  const secretClickTimesRef = useRef<number[]>([]);
 
   // Toast notification
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -145,7 +204,7 @@ export default function App() {
     return () => unsubscribe();
   }, []);
 
-  // Subscribe to Public Store Configuration (`storeConfig/main`)
+  // Subscribe to Public Store Configuration (`storeConfig/main`) & update localStorage cache silently
   useEffect(() => {
     const unsubscribe = subscribeToPublicStoreConfig(
       (data) => {
@@ -156,12 +215,20 @@ export default function App() {
           setPaymentMethods(data.paymentMethods);
           setDelivery(data.delivery);
           setAds(data.ads);
+          writeCachedStoreConfig({
+            settings: data.settings,
+            categories: data.categories,
+            paymentMethods: data.paymentMethods,
+            delivery: data.delivery,
+            ads: data.ads,
+          });
         } else {
-          setSettings(DEFAULT_SHOP_SETTINGS);
-          setCategories(DEFAULT_CATEGORIES);
+          setSettings(INITIAL_SHELL_SETTINGS);
+          setCategories([]);
           setPaymentMethods(DEFAULT_PAYMENT_METHODS);
           setDelivery(DEFAULT_DELIVERY_CONFIG);
-          setAds(DEFAULT_ADS);
+          setAds(INITIAL_SHELL_ADS);
+          writeCachedStoreConfig(null);
         }
         setStoreConfigLoaded(true);
       },
@@ -173,15 +240,12 @@ export default function App() {
     return () => unsubscribe();
   }, []);
 
-  // Subscribe to Public Products (`products`)
+  // Subscribe to Public Products (`products`) & update localStorage cache silently
   useEffect(() => {
     const unsubscribe = subscribeToProducts(
       (liveProducts) => {
-        if (liveProducts.length > 0 || storeExistsInDb) {
-          setProducts(liveProducts);
-        } else {
-          setProducts(DEFAULT_PRODUCTS);
-        }
+        setProducts(liveProducts);
+        writeCachedProducts(liveProducts);
         setProductsLoaded(true);
       },
       (err) => {
@@ -190,7 +254,7 @@ export default function App() {
       }
     );
     return () => unsubscribe();
-  }, [storeExistsInDb]);
+  }, []);
 
   // Seed initial store structure to Firestore once when an authorized Admin signs in to an empty DB
   useEffect(() => {
@@ -242,10 +306,12 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [storeConfigLoaded, settings.welcomePopup?.enabled]);
 
-  // Sync page title
+  // Sync page title once Firestore storeConfig loads
   useEffect(() => {
-    document.title = `${settings.shopName} — আধুনিক অনলাইন শপ`;
-  }, [settings.shopName]);
+    if (storeConfigLoaded && settings.shopName) {
+      document.title = `${settings.shopName} — আধুনিক অনলাইন শপ`;
+    }
+  }, [storeConfigLoaded, settings.shopName]);
 
   // Categories Filter List (Admin managed categories + any product categories)
   const displayCategories = useMemo(() => {
@@ -374,13 +440,50 @@ export default function App() {
     showToast(`অর্ডার ${newOrder.id} সফলভাবে সম্পন্ন হয়েছে`);
   };
 
-  // Admin Access Handlers
+  // Admin Access Handlers (Secret URL hash `#kh-admin-2026` or 5 rapid clicks on footer copyright)
   const handleOpenAdmin = () => {
     if (isAdminUnlocked && isAuthorizedAdminUser(adminUser)) {
       setIsAdminPanelOpen(true);
     } else {
       setAuthRejectError('');
       setIsAdminLoginOpen(true);
+    }
+  };
+
+  useEffect(() => {
+    const checkSecretHash = () => {
+      if (window.location.hash === SECRET_ADMIN_HASH) {
+        if (isAdminUnlocked && isAuthorizedAdminUser(adminUser)) {
+          setIsAdminPanelOpen(true);
+        } else {
+          setAuthRejectError('');
+          setIsAdminLoginOpen(true);
+        }
+        try {
+          window.history.replaceState(
+            null,
+            '',
+            window.location.pathname + window.location.search
+          );
+        } catch {
+          // ignore history restrictions
+        }
+      }
+    };
+    checkSecretHash();
+    window.addEventListener('hashchange', checkSecretHash);
+    return () => window.removeEventListener('hashchange', checkSecretHash);
+  }, [isAdminUnlocked, adminUser]);
+
+  const handleSecretFooterClick = () => {
+    const now = Date.now();
+    const recent = secretClickTimesRef.current.filter((t) => now - t < 2500);
+    recent.push(now);
+    if (recent.length >= 5) {
+      secretClickTimesRef.current = [];
+      handleOpenAdmin();
+    } else {
+      secretClickTimesRef.current = recent;
     }
   };
 
@@ -519,6 +622,7 @@ export default function App() {
       {/* Sticky Top Header */}
       <Header
         settings={settings}
+        isStoreLoaded={storeConfigLoaded}
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
         cartCount={cartCount}
@@ -558,78 +662,120 @@ export default function App() {
       </div>
 
       {/* Hero / Shop Banner */}
-      <HeroBanner settings={settings} />
+      {!storeConfigLoaded ? (
+        <section className="max-w-7xl w-full mx-auto px-3 sm:px-6 pt-4 sm:pt-6">
+          <div className="w-full h-[200px] sm:h-[260px] rounded-2xl bg-slate-200/80 dark:bg-slate-800/80 animate-pulse" />
+        </section>
+      ) : (
+        <HeroBanner settings={settings} />
+      )}
 
       {/* Main Catalog Section */}
       <main id="products" className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-6 sm:py-8">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5">
-          <div>
-            <h2 className="text-lg sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
-              আমাদের পণ্যসমূহ
-            </h2>
-            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-              {productsLoaded
-                ? `মোট ${filteredProducts.length}টি পণ্য প্রদর্শিত হচ্ছে`
-                : 'লাইভ স্টোর লোড হচ্ছে...'}
-            </p>
-          </div>
+        {!productsLoaded || !storeConfigLoaded ? (
+          <div className="space-y-5" aria-hidden="true">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-2">
+                <div className="h-6 w-40 rounded-md bg-slate-200 dark:bg-slate-800 animate-pulse" />
+                <div className="h-3.5 w-28 rounded bg-slate-200 dark:bg-slate-800 animate-pulse" />
+              </div>
+              <div className="flex items-center gap-1.5 overflow-hidden">
+                {Array.from({ length: 4 }).map((_, idx) => (
+                  <div
+                    key={idx}
+                    className="h-9 w-20 rounded-xl bg-slate-200 dark:bg-slate-800 animate-pulse shrink-0"
+                  />
+                ))}
+              </div>
+            </div>
 
-          <div
-            className="flex items-center gap-1.5 overflow-x-auto pb-1"
-            role="tablist"
-            aria-label="পণ্যের ক্যাটাগরি"
-          >
-            {displayCategories.map((cat) => {
-              const active = selectedCategory === cat;
-              return (
-                <button
-                  key={cat}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setSelectedCategory(cat)}
-                  className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                    active
-                      ? 'bg-slate-900 dark:bg-teal-600 text-white'
-                      : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                  }`}
+            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-5">
+              {Array.from({ length: 8 }).map((_, idx) => (
+                <div
+                  key={idx}
+                  className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 overflow-hidden animate-pulse"
                 >
-                  {cat}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Product Grid */}
-        {!productsLoaded && !storeConfigLoaded ? (
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-12 text-center space-y-3">
-            <Loader2 className="w-8 h-8 text-teal-700 dark:text-teal-400 animate-spin mx-auto" />
-            <p className="text-sm font-medium text-slate-600 dark:text-slate-300">
-              লাইভ পণ্য ও স্টোর তথ্য লোড হচ্ছে...
-            </p>
-          </div>
-        ) : filteredProducts.length === 0 ? (
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-10 text-center space-y-3">
-            <PackageSearch className="w-10 h-10 text-slate-400 mx-auto" />
-            <h3 className="text-base font-bold text-slate-800 dark:text-white">
-              কোনো পণ্য পাওয়া যায়নি
-            </h3>
-            <p className="text-sm text-slate-500 dark:text-slate-400">
-              অন্য ক্যাটাগরি বা সার্চ কীওয়ার্ড দিয়ে চেষ্টা করুন।
-            </p>
-            <button
-              type="button"
-              onClick={() => {
-                setSearchQuery('');
-                setSelectedCategory('সব');
-              }}
-              className="px-4 py-2 rounded-xl bg-teal-700 text-white text-xs font-semibold cursor-pointer"
-            >
-              সব পণ্য দেখুন
-            </button>
+                  <div className="aspect-[4/3] w-full bg-slate-200 dark:bg-slate-800" />
+                  <div className="p-3 sm:p-4 space-y-2.5">
+                    <div className="h-3 w-1/2 rounded bg-slate-200 dark:bg-slate-800" />
+                    <div className="h-4 w-5/6 rounded bg-slate-200 dark:bg-slate-800" />
+                    <div className="h-5 w-1/3 rounded bg-slate-200 dark:bg-slate-800" />
+                    <div className="h-9 w-full rounded-lg bg-slate-200 dark:bg-slate-800 mt-2" />
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
         ) : (
+          <>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5">
+              <div>
+                <h2 className="text-lg sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
+                  আমাদের পণ্যসমূহ
+                </h2>
+                <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+                  মোট {filteredProducts.length}টি পণ্য প্রদর্শিত হচ্ছে
+                </p>
+              </div>
+
+              <div
+                className="flex items-center gap-1.5 overflow-x-auto pb-1"
+                role="tablist"
+                aria-label="পণ্যের ক্যাটাগরি"
+              >
+                {displayCategories.map((cat) => {
+                  const active = selectedCategory === cat;
+                  return (
+                    <button
+                      key={cat}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setSelectedCategory(cat)}
+                      className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                        active
+                          ? 'bg-slate-900 dark:bg-teal-600 text-white'
+                          : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {cat}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {products.length === 0 ? (
+              <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-10 text-center space-y-2.5">
+                <PackageSearch className="w-10 h-10 text-slate-400 mx-auto" />
+                <h3 className="text-base font-bold text-slate-800 dark:text-white">
+                  স্টোরে এখনো কোনো পণ্য যুক্ত করা হয়নি
+                </h3>
+                <p className="text-sm text-slate-500 dark:text-slate-400">
+                  নতুন পণ্য যুক্ত হলে এখানে স্বয়ংক্রিয়ভাবে প্রদর্শিত হবে।
+                </p>
+              </div>
+            ) : filteredProducts.length === 0 ? (
+              <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-10 text-center space-y-3">
+                <PackageSearch className="w-10 h-10 text-slate-400 mx-auto" />
+                <h3 className="text-base font-bold text-slate-800 dark:text-white">
+                  কোনো পণ্য পাওয়া যায়নি
+                </h3>
+                <p className="text-sm text-slate-500 dark:text-slate-400">
+                  অন্য ক্যাটাগরি বা সার্চ কীওয়ার্ড দিয়ে চেষ্টা করুন।
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setSelectedCategory('সব');
+                  }}
+                  className="px-4 py-2 rounded-xl bg-teal-700 text-white text-xs font-semibold cursor-pointer"
+                >
+                  সব পণ্য দেখুন
+                </button>
+              </div>
+            ) : (
           <>
             <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-5">
               {firstHalfProducts.map((product) => (
@@ -645,29 +791,31 @@ export default function App() {
 
             <AdBannerSlot ad={ads.mid_grid} />
 
-            {secondHalfProducts.length > 0 && (
-              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-5">
-                {secondHalfProducts.map((product) => (
-                  <ProductCard
-                    key={product.id}
-                    product={product}
-                    onViewDetails={setActiveProduct}
-                    onAddToCart={(p, sz) => handleAddToCart(p, 1, sz)}
-                    onOrderNow={(p, sz) => handleOrderNow(p, 1, sz)}
-                  />
-                ))}
-              </div>
+                {secondHalfProducts.length > 0 && (
+                  <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-5">
+                    {secondHalfProducts.map((product) => (
+                      <ProductCard
+                        key={product.id}
+                        product={product}
+                        onViewDetails={setActiveProduct}
+                        onAddToCart={(p, sz) => handleAddToCart(p, 1, sz)}
+                        onOrderNow={(p, sz) => handleOrderNow(p, 1, sz)}
+                      />
+                    ))}
+                  </div>
+                )}
+              </>
             )}
+
+            <AdBannerSlot ad={ads.bottom} />
           </>
         )}
-
-        <AdBannerSlot ad={ads.bottom} />
       </main>
 
       {/* Footer */}
       <footer className="bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 mt-auto transition-colors">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-5">
-          {enabledPayments.length > 0 && (
+          {storeConfigLoaded && enabledPayments.length > 0 && (
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-5 border-b border-slate-100 dark:border-slate-800">
               <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
                 নিরাপদ পেমেন্ট মাধ্যমসমূহ:
@@ -681,7 +829,19 @@ export default function App() {
           )}
 
           <div className="flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-600 dark:text-slate-400">
-            <p className="font-medium text-center sm:text-left">{settings.footerText}</p>
+            {!storeConfigLoaded ? (
+              <div
+                onClick={handleSecretFooterClick}
+                className="h-4 w-52 rounded bg-slate-200 dark:bg-slate-800 animate-pulse"
+              />
+            ) : (
+              <p
+                onClick={handleSecretFooterClick}
+                className="font-medium text-center sm:text-left select-none"
+              >
+                {settings.footerText || `Copyright © ${settings.shopName || 'Store'}`}
+              </p>
+            )}
             <div className="flex flex-wrap items-center justify-center gap-4">
               {settings.support?.enabled && (
                 <a
@@ -701,13 +861,6 @@ export default function App() {
               >
                 <ClipboardCheck className="w-3.5 h-3.5" />
                 <span>অর্ডার ট্র্যাক করুন</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleOpenAdmin}
-                className="font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer"
-              >
-                অ্যাডমিন প্যানেল
               </button>
             </div>
           </div>

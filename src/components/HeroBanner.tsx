@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Facebook, Instagram, Youtube, MessageCircle, ArrowDown, Headphones } from 'lucide-react';
 import { ShopSettings } from '../types/store';
 import { formatPhoneForWhatsApp, getSupportUrl } from '../utils/crypto';
@@ -10,6 +10,16 @@ interface HeroBannerProps {
 
 export const HeroBanner: React.FC<HeroBannerProps> = ({ settings }) => {
   const [bannerBroken, setBannerBroken] = useState(false);
+  const [logoBroken, setLogoBroken] = useState(false);
+
+  useEffect(() => {
+    setBannerBroken(false);
+  }, [settings.heroBannerUrl]);
+
+  useEffect(() => {
+    setLogoBroken(false);
+  }, [settings.logoUrl]);
+
   const waPhone = formatPhoneForWhatsApp(settings.whatsappNumber);
   const supportUrl = getSupportUrl(
     settings.support?.customLink,
@@ -44,12 +54,13 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({ settings }) => {
         <div className="relative z-10 w-full p-5 sm:p-8 lg:p-12 flex flex-col md:flex-row md:items-end justify-between gap-6">
           <div className="max-w-2xl space-y-3 sm:space-y-4">
             <div className="flex items-center gap-3">
-              {settings.logoUrl ? (
+              {settings.logoUrl && !logoBroken ? (
                 <img
                   src={settings.logoUrl}
                   alt={settings.shopName}
                   referrerPolicy="no-referrer"
-                  className="w-11 h-11 sm:w-12 sm:h-12 rounded-xl object-cover border border-white/25 bg-white shrink-0"
+                  onError={() => setLogoBroken(true)}
+                  className="w-11 h-11 sm:w-12 sm:h-12 rounded-xl object-contain border border-white/25 bg-white shrink-0"
                 />
               ) : (
                 <StoreEmblem className="w-11 h-11 sm:w-12 sm:h-12 shrink-0 ring-1 ring-white/20 rounded-[10px]" />
