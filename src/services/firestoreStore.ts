@@ -11,6 +11,7 @@ import {
   Unsubscribe,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
+import firebaseConfig from '../../firebase-applet-config.json';
 import {
   AdSlotConfig,
   CustomerParcelStats,
@@ -128,7 +129,162 @@ export function writeCachedProducts(products: Product[]): void {
   try {
     window.localStorage.setItem(PRODUCTS_CACHE_KEY, JSON.stringify(products));
   } catch {
-    // Ignore storage quota or private mode errors silently
+    // Fallback if storage quota is tight due to many large inline images: cache metadata & compact images
+    try {
+      const compact = products.map((p) => ({
+        ...p,
+        image:
+          p.image && p.image.startsWith('data:') && p.image.length > 120000
+            ? ''
+            : p.image,
+      }));
+      window.localStorage.setItem(PRODUCTS_CACHE_KEY, JSON.stringify(compact));
+    } catch {
+      // Ignore storage quota or private mode errors silently
+    }
+  }
+}
+
+type FirestoreRestValue = {
+  stringValue?: string;
+  integerValue?: string;
+  doubleValue?: number;
+  booleanValue?: boolean;
+  nullValue?: null;
+  timestampValue?: string;
+  mapValue?: { fields?: Record<string, FirestoreRestValue> };
+  arrayValue?: { values?: FirestoreRestValue[] };
+};
+
+function decodeRestValue(val?: FirestoreRestValue): unknown {
+  if (!val) return undefined;
+  if ('stringValue' in val) return val.stringValue;
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('booleanValue' in val) return Boolean(val.booleanValue);
+  if ('nullValue' in val) return null;
+  if ('timestampValue' in val) return val.timestampValue;
+  if ('arrayValue' in val) {
+    return (val.arrayValue?.values || []).map((v) => decodeRestValue(v));
+  }
+  if ('mapValue' in val) {
+    const out: Record<string, unknown> = {};
+    const fields = val.mapValue?.fields || {};
+    for (const [k, v] of Object.entries(fields)) {
+      out[k] = decodeRestValue(v);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function decodeRestFields(fields?: Record<string, FirestoreRestValue>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!fields) return out;
+  for (const [k, v] of Object.entries(fields)) {
+    out[k] = decodeRestValue(v);
+  }
+  return out;
+}
+
+function getFirestoreRestBaseUrl(): string {
+  const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
+  return `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${dbId}/documents`;
+}
+
+export async function prefetchPublicStoreConfigViaRest(): Promise<
+  (StoreConfigDoc & { existsInDb: boolean }) | null
+> {
+  try {
+    const url = `${getFirestoreRestBaseUrl()}/storeConfig/main?key=${encodeURIComponent(
+      firebaseConfig.apiKey
+    )}`;
+    const res = await fetch(url, { cache: 'no-store' });
+    if (res.status === 404) {
+      return {
+        existsInDb: false,
+        settings: DEFAULT_SHOP_SETTINGS,
+        categories: DEFAULT_CATEGORIES,
+        paymentMethods: DEFAULT_PAYMENT_METHODS,
+        delivery: DEFAULT_DELIVERY_CONFIG,
+        ads: DEFAULT_ADS,
+      };
+    }
+    if (!res.ok) return null;
+    const json = (await res.json()) as { fields?: Record<string, FirestoreRestValue> };
+    const raw = decodeRestFields(json.fields) as Partial<StoreConfigDoc>;
+    return {
+      existsInDb: true,
+      settings: mergeSettingsWithDefaults(raw.settings),
+      categories: Array.isArray(raw.categories) ? raw.categories : DEFAULT_CATEGORIES,
+      paymentMethods: Array.isArray(raw.paymentMethods)
+        ? raw.paymentMethods
+        : DEFAULT_PAYMENT_METHODS,
+      delivery: { ...DEFAULT_DELIVERY_CONFIG, ...(raw.delivery || {}) },
+      ads: {
+        mid_grid: { ...DEFAULT_ADS.mid_grid, ...(raw.ads?.mid_grid || {}) },
+        bottom: { ...DEFAULT_ADS.bottom, ...(raw.ads?.bottom || {}) },
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function prefetchProductsViaRest(): Promise<Product[] | null> {
+  try {
+    const url = `${getFirestoreRestBaseUrl()}:runQuery?key=${encodeURIComponent(
+      firebaseConfig.apiKey
+    )}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      cache: 'no-store',
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'products' }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'price' },
+              op: 'GREATER_THAN_OR_EQUAL',
+              value: { integerValue: '0' },
+            },
+          },
+        },
+      }),
+    });
+    if (!res.ok) return null;
+    const rows = (await res.json()) as Array<{
+      document?: { name?: string; fields?: Record<string, FirestoreRestValue> };
+    }>;
+    if (!Array.isArray(rows)) return null;
+
+    const items: Array<Product & { sortOrder?: number }> = [];
+    for (const row of rows) {
+      if (!row.document?.fields) continue;
+      const d = decodeRestFields(row.document.fields) as Partial<Product> & {
+        sortOrder?: number;
+      };
+      const docId = row.document.name?.split('/').pop() || '';
+      if (!d.name) continue;
+      items.push({
+        id: d.id || docId,
+        name: d.name,
+        category: d.category || 'অন্যান্য',
+        price: Number(d.price) || 0,
+        oldPrice: typeof d.oldPrice === 'number' ? d.oldPrice : undefined,
+        image: d.image || '',
+        description: d.description || '',
+        inStock: d.inStock !== false,
+        label: d.label,
+        sizes: Array.isArray(d.sizes) ? d.sizes : [],
+        sortOrder: typeof d.sortOrder === 'number' ? d.sortOrder : 999,
+      });
+    }
+    items.sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
+    return items.map(({ sortOrder: _omit, ...rest }) => rest);
+  } catch {
+    return null;
   }
 }
 

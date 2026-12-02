@@ -34,6 +34,8 @@ import {
   testFirestoreConnection,
 } from './firebase';
 import {
+  prefetchProductsViaRest,
+  prefetchPublicStoreConfigViaRest,
   readCachedProducts,
   readCachedStoreConfig,
   saveAllAdminChangesToFirestore,
@@ -151,6 +153,8 @@ export default function App() {
   const [authRejectError, setAuthRejectError] = useState('');
   const seededOnceRef = useRef(false);
   const secretClickTimesRef = useRef<number[]>([]);
+  const liveConfigArrivedRef = useRef(false);
+  const liveProductsArrivedRef = useRef(false);
 
   // Toast notification
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -204,10 +208,42 @@ export default function App() {
     return () => unsubscribe();
   }, []);
 
-  // Subscribe to Public Store Configuration (`storeConfig/main`) & update localStorage cache silently
+  // Subscribe to Public Store Configuration (`storeConfig/main`) + fast REST prefetch on cold cache
   useEffect(() => {
+    let cancelled = false;
+
+    if (!initialCachedConfig) {
+      prefetchPublicStoreConfigViaRest().then((data) => {
+        if (cancelled || !data || liveConfigArrivedRef.current) return;
+        setStoreExistsInDb(data.existsInDb);
+        if (data.existsInDb) {
+          setSettings(data.settings);
+          setCategories(data.categories);
+          setPaymentMethods(data.paymentMethods);
+          setDelivery(data.delivery);
+          setAds(data.ads);
+          writeCachedStoreConfig({
+            settings: data.settings,
+            categories: data.categories,
+            paymentMethods: data.paymentMethods,
+            delivery: data.delivery,
+            ads: data.ads,
+          });
+        } else {
+          setSettings(INITIAL_SHELL_SETTINGS);
+          setCategories([]);
+          setPaymentMethods(DEFAULT_PAYMENT_METHODS);
+          setDelivery(DEFAULT_DELIVERY_CONFIG);
+          setAds(INITIAL_SHELL_ADS);
+          writeCachedStoreConfig(null);
+        }
+        setStoreConfigLoaded(true);
+      });
+    }
+
     const unsubscribe = subscribeToPublicStoreConfig(
       (data) => {
+        liveConfigArrivedRef.current = true;
         setStoreExistsInDb(data.existsInDb);
         if (data.existsInDb) {
           setSettings(data.settings);
@@ -237,13 +273,28 @@ export default function App() {
         setStoreConfigLoaded(true);
       }
     );
-    return () => unsubscribe();
-  }, []);
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [initialCachedConfig]);
 
-  // Subscribe to Public Products (`products`) & update localStorage cache silently
+  // Subscribe to Public Products (`products`) + fast REST prefetch on cold cache
   useEffect(() => {
+    let cancelled = false;
+
+    if (initialCachedProducts === null) {
+      prefetchProductsViaRest().then((fastProducts) => {
+        if (cancelled || !fastProducts || liveProductsArrivedRef.current) return;
+        setProducts(fastProducts);
+        writeCachedProducts(fastProducts);
+        setProductsLoaded(true);
+      });
+    }
+
     const unsubscribe = subscribeToProducts(
       (liveProducts) => {
+        liveProductsArrivedRef.current = true;
         setProducts(liveProducts);
         writeCachedProducts(liveProducts);
         setProductsLoaded(true);
@@ -253,8 +304,11 @@ export default function App() {
         setProductsLoaded(true);
       }
     );
-    return () => unsubscribe();
-  }, []);
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [initialCachedProducts]);
 
   // Seed initial store structure to Firestore once when an authorized Admin signs in to an empty DB
   useEffect(() => {
@@ -672,7 +726,7 @@ export default function App() {
 
       {/* Main Catalog Section */}
       <main id="products" className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-6 sm:py-8">
-        {!productsLoaded || !storeConfigLoaded ? (
+        {!storeConfigLoaded ? (
           <div className="space-y-5" aria-hidden="true">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="space-y-2">
@@ -713,9 +767,13 @@ export default function App() {
                 <h2 className="text-lg sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
                   আমাদের পণ্যসমূহ
                 </h2>
-                <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-                  মোট {filteredProducts.length}টি পণ্য প্রদর্শিত হচ্ছে
-                </p>
+                {productsLoaded ? (
+                  <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+                    মোট {filteredProducts.length}টি পণ্য প্রদর্শিত হচ্ছে
+                  </p>
+                ) : (
+                  <div className="h-4 w-32 rounded bg-slate-200 dark:bg-slate-800 animate-pulse mt-1" />
+                )}
               </div>
 
               <div
@@ -745,7 +803,24 @@ export default function App() {
               </div>
             </div>
 
-            {products.length === 0 ? (
+            {!productsLoaded ? (
+              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-5" aria-hidden="true">
+                {Array.from({ length: 8 }).map((_, idx) => (
+                  <div
+                    key={idx}
+                    className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 overflow-hidden animate-pulse"
+                  >
+                    <div className="aspect-[4/3] w-full bg-slate-200 dark:bg-slate-800" />
+                    <div className="p-3 sm:p-4 space-y-2.5">
+                      <div className="h-3 w-1/2 rounded bg-slate-200 dark:bg-slate-800" />
+                      <div className="h-4 w-5/6 rounded bg-slate-200 dark:bg-slate-800" />
+                      <div className="h-5 w-1/3 rounded bg-slate-200 dark:bg-slate-800" />
+                      <div className="h-9 w-full rounded-lg bg-slate-200 dark:bg-slate-800 mt-2" />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : products.length === 0 ? (
               <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-10 text-center space-y-2.5">
                 <PackageSearch className="w-10 h-10 text-slate-400 mx-auto" />
                 <h3 className="text-base font-bold text-slate-800 dark:text-white">
@@ -776,20 +851,20 @@ export default function App() {
                 </button>
               </div>
             ) : (
-          <>
-            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-5">
-              {firstHalfProducts.map((product) => (
-                <ProductCard
-                  key={product.id}
-                  product={product}
-                  onViewDetails={setActiveProduct}
-                  onAddToCart={(p, sz) => handleAddToCart(p, 1, sz)}
-                  onOrderNow={(p, sz) => handleOrderNow(p, 1, sz)}
-                />
-              ))}
-            </div>
+              <>
+                <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-5">
+                  {firstHalfProducts.map((product) => (
+                    <ProductCard
+                      key={product.id}
+                      product={product}
+                      onViewDetails={setActiveProduct}
+                      onAddToCart={(p, sz) => handleAddToCart(p, 1, sz)}
+                      onOrderNow={(p, sz) => handleOrderNow(p, 1, sz)}
+                    />
+                  ))}
+                </div>
 
-            <AdBannerSlot ad={ads.mid_grid} />
+                <AdBannerSlot ad={ads.mid_grid} />
 
                 {secondHalfProducts.length > 0 && (
                   <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-5">

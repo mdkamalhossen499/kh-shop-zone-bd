@@ -154,19 +154,21 @@ export const Header: React.FC<HeaderProps> = ({
             <span className="hidden xl:inline">{isDark ? 'Day' : 'Night'}</span>
           </button>
 
-          {/* Cart Button */}
-          <button
-            type="button"
-            onClick={onOpenCart}
-            aria-label={`কার্ট দেখুন (${cartCount}টি পণ্য)`}
-            className="relative min-h-[40px] px-3 py-2 flex items-center gap-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 focus-visible:ring-offset-2"
-          >
-            <ShoppingBag className="w-4 h-4" />
-            <span className="hidden sm:inline">কার্ট</span>
-            <span className="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-white text-teal-800 text-xs font-bold tabular-nums">
-              {cartCount}
-            </span>
-          </button>
+          {/* Cart Button — hidden when cart is empty or store is still loading */}
+          {isStoreLoaded && cartCount > 0 && (
+            <button
+              type="button"
+              onClick={onOpenCart}
+              aria-label={`কার্ট দেখুন (${cartCount}টি পণ্য)`}
+              className="relative min-h-[40px] px-3 py-2 flex items-center gap-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 focus-visible:ring-offset-2"
+            >
+              <ShoppingBag className="w-4 h-4" />
+              <span className="hidden sm:inline">কার্ট</span>
+              <span className="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-white text-teal-800 text-xs font-bold tabular-nums">
+                {cartCount}
+              </span>
+            </button>
+          )}
 
           {/* Admin Panel Return Shortcut — rendered ONLY when verified admin is unlocked */}
           {isAdminUnlocked && (
