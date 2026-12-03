@@ -85,6 +85,14 @@ export interface ParcelStatsDoc {
 
 const STORE_CONFIG_CACHE_KEY = 'kh_public_store_config_cache_v1';
 const PRODUCTS_CACHE_KEY = 'kh_public_products_cache_v1';
+export const COVER_IMAGE_TOKEN = '__COVER__';
+
+export interface AdminSaveSnapshot {
+  storeExistsInDb: boolean;
+  config?: StoreConfigDoc;
+  products?: Product[];
+  orders?: Order[];
+}
 
 const LEGACY_GENERIC_CATEGORY_NAMES = new Set([
   'ইলেকট্রনিক্স',
@@ -316,6 +324,22 @@ export function writeCachedStoreConfig(data: StoreConfigDoc | null): void {
   }
 }
 
+function deduplicateProductsForStorage(products: Product[]): Product[] {
+  return products.map((p) => {
+    const cover = (p.image || '').trim();
+    if (!Array.isArray(p.variants) || p.variants.length === 0) {
+      return p;
+    }
+    return {
+      ...p,
+      variants: p.variants.map((v) => ({
+        ...v,
+        image: cover && v.image === cover ? COVER_IMAGE_TOKEN : v.image,
+      })),
+    };
+  });
+}
+
 export function readCachedProducts(): Product[] | null {
   if (typeof window === 'undefined' || !window.localStorage) return null;
   try {
@@ -323,7 +347,17 @@ export function readCachedProducts(): Product[] | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return null;
-    return parsed as Product[];
+    return (parsed as Product[]).map((p) => {
+      const cover = (p.image || '').trim();
+      const variants = Array.isArray(p.variants)
+        ? normalizeProductVariants(p.variants, cover)
+        : undefined;
+      return {
+        ...p,
+        image: cover || variants?.[0]?.image || '',
+        variants,
+      };
+    });
   } catch {
     return null;
   }
@@ -331,12 +365,13 @@ export function readCachedProducts(): Product[] | null {
 
 export function writeCachedProducts(products: Product[]): void {
   if (typeof window === 'undefined' || !window.localStorage) return;
+  const deduped = deduplicateProductsForStorage(products);
   try {
-    window.localStorage.setItem(PRODUCTS_CACHE_KEY, JSON.stringify(products));
+    window.localStorage.setItem(PRODUCTS_CACHE_KEY, JSON.stringify(deduped));
   } catch {
     // Tier 1 fallback: ALWAYS preserve every cover p.image for 0ms homepage cards; strip inline variant data URLs
     try {
-      const coversPreserved = products.map((p) => ({
+      const coversPreserved = deduped.map((p) => ({
         ...p,
         variants: Array.isArray(p.variants)
           ? p.variants.map((v) => ({
@@ -351,7 +386,7 @@ export function writeCachedProducts(products: Product[]): void {
       try {
         let usedChars = 0;
         const COVER_CHAR_BUDGET = 3200000;
-        const budgeted = products.map((p) => {
+        const budgeted = deduped.map((p) => {
           const img = p.image || '';
           const isData = img.startsWith('data:');
           let keptCover = img;
@@ -379,6 +414,236 @@ export function writeCachedProducts(products: Product[]): void {
       }
     }
   }
+}
+
+let pendingConfigIdleHandle: number | null = null;
+let pendingProductsIdleHandle: number | null = null;
+
+function scheduleIdleWork(task: () => void, prevHandle: number | null): number {
+  if (typeof window === 'undefined') {
+    task();
+    return 0;
+  }
+  const win = window as Window & {
+    requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+    cancelIdleCallback?: (id: number) => void;
+  };
+  if (prevHandle !== null) {
+    if (win.cancelIdleCallback) {
+      win.cancelIdleCallback(prevHandle);
+    } else {
+      window.clearTimeout(prevHandle);
+    }
+  }
+  if (win.requestIdleCallback) {
+    return win.requestIdleCallback(task, { timeout: 600 });
+  }
+  return window.setTimeout(task, 120);
+}
+
+export function writeCachedStoreConfigIdle(data: StoreConfigDoc | null): void {
+  pendingConfigIdleHandle = scheduleIdleWork(
+    () => {
+      pendingConfigIdleHandle = null;
+      writeCachedStoreConfig(data);
+    },
+    pendingConfigIdleHandle
+  );
+}
+
+export function writeCachedProductsIdle(products: Product[]): void {
+  pendingProductsIdleHandle = scheduleIdleWork(
+    () => {
+      pendingProductsIdleHandle = null;
+      writeCachedProducts(products);
+    },
+    pendingProductsIdleHandle
+  );
+}
+
+function areStringArraysEqual(a?: string[], b?: string[]): boolean {
+  const arrA = a || [];
+  const arrB = b || [];
+  if (arrA.length !== arrB.length) return false;
+  for (let i = 0; i < arrA.length; i++) {
+    if (arrA[i] !== arrB[i]) return false;
+  }
+  return true;
+}
+
+export function areProductsEqual(a: Product, b: Product): boolean {
+  if (a === b) return true;
+  if (
+    a.id !== b.id ||
+    a.name !== b.name ||
+    a.category !== b.category ||
+    (a.subcategory || '') !== (b.subcategory || '') ||
+    a.price !== b.price ||
+    (a.oldPrice ?? null) !== (b.oldPrice ?? null) ||
+    a.image !== b.image ||
+    a.description !== b.description ||
+    a.inStock !== b.inStock ||
+    (a.label || '') !== (b.label || '')
+  ) {
+    return false;
+  }
+  if (!areStringArraysEqual(a.sizes, b.sizes)) return false;
+  const va = a.variants || [];
+  const vb = b.variants || [];
+  if (va.length !== vb.length) return false;
+  for (let i = 0; i < va.length; i++) {
+    if (va[i].id !== vb[i].id || va[i].label !== vb[i].label || va[i].image !== vb[i].image) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function areProductListsEqual(a: Product[], b: Product[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!areProductsEqual(a[i], b[i])) return false;
+  }
+  return true;
+}
+
+function areSettingsEqual(a: ShopSettings, b: ShopSettings): boolean {
+  if (a === b) return true;
+  return (
+    a.shopName === b.shopName &&
+    a.tagline === b.tagline &&
+    a.logoUrl === b.logoUrl &&
+    a.heroBannerUrl === b.heroBannerUrl &&
+    a.heroBadgeText === b.heroBadgeText &&
+    a.heroCtaText === b.heroCtaText &&
+    a.whatsappNumber === b.whatsappNumber &&
+    a.autoNotifyWhatsappOnOrder === b.autoNotifyWhatsappOnOrder &&
+    a.footerText === b.footerText &&
+    a.socialLinks?.facebook === b.socialLinks?.facebook &&
+    a.socialLinks?.instagram === b.socialLinks?.instagram &&
+    a.socialLinks?.youtube === b.socialLinks?.youtube &&
+    a.welcomePopup?.enabled === b.welcomePopup?.enabled &&
+    a.welcomePopup?.title === b.welcomePopup?.title &&
+    a.welcomePopup?.message === b.welcomePopup?.message &&
+    a.welcomePopup?.buttonText === b.welcomePopup?.buttonText &&
+    a.support?.enabled === b.support?.enabled &&
+    a.support?.label === b.support?.label &&
+    a.support?.phone === b.support?.phone &&
+    (a.support?.customLink || '') === (b.support?.customLink || '')
+  );
+}
+
+function areCategoryTreesEqual(a: CategoryConfig[], b: CategoryConfig[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const ca = a[i];
+    const cb = b[i];
+    if (ca.id !== cb.id || ca.name !== cb.name || ca.enabled !== cb.enabled) return false;
+    if (ca.subcategories.length !== cb.subcategories.length) return false;
+    for (let j = 0; j < ca.subcategories.length; j++) {
+      const sa = ca.subcategories[j];
+      const sb = cb.subcategories[j];
+      if (sa.id !== sb.id || sa.name !== sb.name || sa.enabled !== sb.enabled) return false;
+    }
+  }
+  return true;
+}
+
+function arePoliciesEqual(a: PolicyPageConfig[], b: PolicyPageConfig[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (
+      a[i].id !== b[i].id ||
+      a[i].title !== b[i].title ||
+      a[i].contentHtml !== b[i].contentHtml ||
+      (a[i].updatedAt || '') !== (b[i].updatedAt || '')
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function arePaymentMethodsEqual(a: PaymentMethodConfig[], b: PaymentMethodConfig[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const pa = a[i];
+    const pb = b[i];
+    if (
+      pa.id !== pb.id ||
+      pa.name !== pb.name ||
+      pa.shortName !== pb.shortName ||
+      pa.accountNumber !== pb.accountNumber ||
+      pa.accountType !== pb.accountType ||
+      pa.instructions !== pb.instructions ||
+      pa.enabled !== pb.enabled ||
+      (pa.logoUrl || '') !== (pb.logoUrl || '') ||
+      Boolean(pa.isCard) !== Boolean(pb.isCard) ||
+      (pa.gatewayUrl || '') !== (pb.gatewayUrl || '') ||
+      Boolean(pa.cardDirectFormEnabled) !== Boolean(pb.cardDirectFormEnabled)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areDeliveryConfigsEqual(a: DeliveryConfig, b: DeliveryConfig): boolean {
+  if (a === b) return true;
+  return (
+    a.insideDhakaCharge === b.insideDhakaCharge &&
+    a.outsideDhakaCharge === b.outsideDhakaCharge &&
+    a.insideDhakaLabel === b.insideDhakaLabel &&
+    a.outsideDhakaLabel === b.outsideDhakaLabel &&
+    (a.freeDeliveryAbove ?? null) === (b.freeDeliveryAbove ?? null) &&
+    Boolean(a.codEnabled) === Boolean(b.codEnabled) &&
+    a.codNote === b.codNote &&
+    Boolean(a.advanceDeliveryEnabled) === Boolean(b.advanceDeliveryEnabled) &&
+    a.advanceDeliveryAmountType === b.advanceDeliveryAmountType &&
+    a.advanceCustomAmount === b.advanceCustomAmount &&
+    a.advanceDeliveryNote === b.advanceDeliveryNote &&
+    Boolean(a.fullOnlineEnabled) === Boolean(b.fullOnlineEnabled) &&
+    areStringArraysEqual(a.sizeTemplates, b.sizeTemplates)
+  );
+}
+
+function areAdSlotsEqual(a: AdSlotConfig, b: AdSlotConfig): boolean {
+  if (a === b) return true;
+  return (
+    a.id === b.id &&
+    a.enabled === b.enabled &&
+    a.mode === b.mode &&
+    a.imageUrl === b.imageUrl &&
+    a.title === b.title &&
+    a.linkUrl === b.linkUrl &&
+    a.altText === b.altText &&
+    a.customCode === b.customCode
+  );
+}
+
+function areAdsEqual(
+  a: { mid_grid: AdSlotConfig; bottom: AdSlotConfig },
+  b: { mid_grid: AdSlotConfig; bottom: AdSlotConfig }
+): boolean {
+  if (a === b) return true;
+  return areAdSlotsEqual(a.mid_grid, b.mid_grid) && areAdSlotsEqual(a.bottom, b.bottom);
+}
+
+export function areStoreConfigsEqual(a: StoreConfigDoc, b: StoreConfigDoc): boolean {
+  if (a === b) return true;
+  return (
+    areSettingsEqual(a.settings, b.settings) &&
+    areStringArraysEqual(a.categories, b.categories) &&
+    areCategoryTreesEqual(a.categoryTree, b.categoryTree) &&
+    arePoliciesEqual(a.policies, b.policies) &&
+    arePaymentMethodsEqual(a.paymentMethods, b.paymentMethods) &&
+    areDeliveryConfigsEqual(a.delivery, b.delivery) &&
+    areAdsEqual(a.ads, b.ads)
+  );
 }
 
 type FirestoreRestValue = {
@@ -508,8 +773,9 @@ export async function prefetchProductsViaRest(): Promise<Product[] | null> {
       };
       const docId = row.document.name?.split('/').pop() || '';
       if (!d.name) continue;
-      const variants = normalizeProductVariants(d.variants);
-      const coverImage = (d.image || '').trim() || variants[0]?.image || '';
+      const rawCover = (d.image || '').trim();
+      const variants = normalizeProductVariants(d.variants, rawCover);
+      const coverImage = rawCover || variants[0]?.image || '';
       items.push({
         id: d.id || docId,
         name: d.name,
@@ -554,29 +820,38 @@ export async function hashNormalizedPhone(rawPhone: string): Promise<string> {
   return ((h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0')).repeat(4).slice(0, 64);
 }
 
-function normalizeProductVariants(raw: unknown): ProductVariant[] {
+function normalizeProductVariants(raw: unknown, coverImage?: string): ProductVariant[] {
   if (!Array.isArray(raw)) return [];
+  const resolvedCover = (coverImage || '').trim();
   return raw
     .filter(
       (v): v is Partial<ProductVariant> =>
         Boolean(v && typeof v === 'object' && typeof (v as ProductVariant).image === 'string')
     )
-    .map((v, idx) => ({
-      id: typeof v.id === 'string' && v.id.trim() ? v.id.trim().slice(0, 64) : `var-${idx + 1}`,
-      label: typeof v.label === 'string' ? v.label.trim().slice(0, 80) : '',
-      image: (v.image || '').trim(),
-    }))
-    .filter((v) => v.image.length > 0)
+    .map((v, idx) => {
+      const rawImg = (v.image || '').trim();
+      const expandedImg = rawImg === COVER_IMAGE_TOKEN ? resolvedCover : rawImg;
+      return {
+        id: typeof v.id === 'string' && v.id.trim() ? v.id.trim().slice(0, 64) : `var-${idx + 1}`,
+        label: typeof v.label === 'string' ? v.label.trim().slice(0, 80) : '',
+        image: expandedImg,
+      };
+    })
+    .filter((v) => v.image.length > 0 && v.image !== COVER_IMAGE_TOKEN)
     .slice(0, 10);
 }
 
 function cleanProductForFirestore(product: Product, sortOrder: number) {
-  const cleanVariants = normalizeProductVariants(product.variants);
-  const safeImage = (product.image || '').trim() || cleanVariants[0]?.image || '';
+  const expandedVariants = normalizeProductVariants(product.variants, product.image);
+  const safeImage = (product.image || '').trim() || expandedVariants[0]?.image || '';
   if (safeImage.length > 595000) {
     throw new Error('পণ্যের ছবির সাইজ বা URL নির্ধারিত সীমার চেয়ে বড়। অনুগ্রহ করে ছবিটি পুনরায় আপলোড করুন।');
   }
-  const totalVariantBytes = cleanVariants.reduce((sum, v) => sum + v.image.length, 0);
+  // Deduplicate any variant whose image matches the primary cover image so Firestore stores it once
+  const storageVariants = expandedVariants.map((v) =>
+    safeImage && v.image === safeImage ? { ...v, image: COVER_IMAGE_TOKEN } : v
+  );
+  const totalVariantBytes = storageVariants.reduce((sum, v) => sum + v.image.length, 0);
   if (safeImage.length + totalVariantBytes > 880000) {
     throw new Error(
       `“${product.name}” প্রোডাক্টের সব ছবির সম্মিলিত সাইজ অনেক বড়। অনুগ্রহ করে ছবিগুলো পুনরায় আপলোড বা সংখ্যা কমান।`
@@ -588,7 +863,7 @@ function cleanProductForFirestore(product: Product, sortOrder: number) {
     category: (product.category || 'অন্যান্য').trim().slice(0, 100),
     price: Math.max(0, Number(product.price) || 0),
     image: safeImage,
-    variants: cleanVariants,
+    variants: storageVariants,
     description: (product.description || '').slice(0, 10000),
     inStock: Boolean(product.inStock),
     isPublic: true,
@@ -724,8 +999,9 @@ export function subscribeToProducts(
       const items: Array<Product & { sortOrder?: number }> = [];
       snap.forEach((docSnap) => {
         const d = docSnap.data() as Product & { sortOrder?: number };
-        const variants = normalizeProductVariants(d.variants);
-        const coverImage = (d.image || '').trim() || variants[0]?.image || '';
+        const rawCover = (d.image || '').trim();
+        const variants = normalizeProductVariants(d.variants, rawCover);
+        const coverImage = rawCover || variants[0]?.image || '';
         items.push({
           id: d.id || docSnap.id,
           name: d.name,
@@ -916,6 +1192,111 @@ export async function seedInitialStoreToFirestore(adminEmail: string): Promise<v
   );
 }
 
+async function compressProductImagesForSave(p: Product): Promise<Product> {
+  const expandedVariants = normalizeProductVariants(p.variants, p.image);
+  const distinctDataUrls = new Set<string>();
+  const rawCoverCandidate = (p.image || '').trim() || expandedVariants[0]?.image || '';
+  if (rawCoverCandidate.startsWith('data:image/')) {
+    distinctDataUrls.add(rawCoverCandidate);
+  }
+  for (const v of expandedVariants) {
+    if (v.image.startsWith('data:image/')) {
+      distinctDataUrls.add(v.image);
+    }
+  }
+  const totalDistinctDataSlots = distinctDataUrls.size;
+  const perImageBudget =
+    totalDistinctDataSlots > 3
+      ? 55000
+      : totalDistinctDataSlots > 1
+      ? 68000
+      : 85000;
+  const targetDim = 640;
+
+  const compressedCache = new Map<string, string>();
+  const compressOnce = async (src: string): Promise<string> => {
+    if (!src) return '';
+    if (compressedCache.has(src)) return compressedCache.get(src) as string;
+    const out = await recompressDataUrlToFit(src, perImageBudget, targetDim);
+    compressedCache.set(src, out);
+    return out;
+  };
+
+  const compressedVariants = await Promise.all(
+    expandedVariants.map(async (v) => ({
+      ...v,
+      image: await compressOnce(v.image),
+    }))
+  );
+  const rawCover = (p.image || '').trim() || compressedVariants[0]?.image || '';
+  const compressedCover = await compressOnce(rawCover);
+
+  return {
+    ...p,
+    image: compressedCover,
+    variants: compressedVariants,
+  };
+}
+
+export function normalizeAdminPayloadForClient(payload: {
+  settings: ShopSettings;
+  categories: string[];
+  categoryTree: CategoryConfig[];
+  policies?: PolicyPageConfig[];
+  products: Product[];
+  paymentMethods: PaymentMethodConfig[];
+  delivery: DeliveryConfig;
+  ads: { mid_grid: AdSlotConfig; bottom: AdSlotConfig };
+  orders: Order[];
+}): {
+  config: StoreConfigDoc;
+  products: Product[];
+  orders: Order[];
+} {
+  const cleanCategoryTree = normalizeCategoryTree(payload.categoryTree, payload.categories);
+  const derivedEnabledCategories = deriveEnabledCategoryNames(cleanCategoryTree);
+  const cleanPolicies = normalizePolicies(payload.policies);
+  const normalizedPayments = normalizePaymentMethods(payload.paymentMethods);
+  const cleanSettings = cleanSettingsForFirestore(mergeSettingsWithDefaults(payload.settings));
+
+  const cleanProducts = payload.products.map((p) => {
+    const variants = normalizeProductVariants(p.variants, p.image);
+    const coverImage = (p.image || '').trim() || variants[0]?.image || '';
+    return {
+      ...p,
+      name: p.name.trim().slice(0, 200),
+      category: (p.category || 'অন্যান্য').trim().slice(0, 100),
+      subcategory:
+        typeof p.subcategory === 'string' && p.subcategory.trim()
+          ? p.subcategory.trim().slice(0, 100)
+          : undefined,
+      price: Math.max(0, Number(p.price) || 0),
+      image: coverImage,
+      variants,
+      description: (p.description || '').slice(0, 10000),
+      inStock: Boolean(p.inStock),
+      sizes: Array.isArray(p.sizes) ? p.sizes.slice(0, 25) : [],
+    };
+  });
+
+  return {
+    config: {
+      settings: cleanSettings,
+      categories: derivedEnabledCategories.slice(0, 60),
+      categoryTree: cleanCategoryTree,
+      policies: cleanPolicies,
+      paymentMethods: normalizedPayments.slice(0, 10),
+      delivery: { ...DEFAULT_DELIVERY_CONFIG, ...payload.delivery },
+      ads: {
+        mid_grid: { ...DEFAULT_ADS.mid_grid, ...(payload.ads?.mid_grid || {}) },
+        bottom: { ...DEFAULT_ADS.bottom, ...(payload.ads?.bottom || {}) },
+      },
+    },
+    products: cleanProducts,
+    orders: payload.orders,
+  };
+}
+
 export async function saveAllAdminChangesToFirestore(
   payload: {
     settings: ShopSettings;
@@ -930,97 +1311,153 @@ export async function saveAllAdminChangesToFirestore(
   },
   existingProductIds: string[],
   existingOrders: Order[],
-  adminEmail: string
+  adminEmail: string,
+  previousSnapshot?: AdminSaveSnapshot
 ): Promise<void> {
-  // Pre-compress any oversized data URLs cleanly (never chop base64 bytes)
-  const safeSettings: ShopSettings = {
-    ...payload.settings,
-    logoUrl: await recompressDataUrlToFit(payload.settings.logoUrl || '', 120000, 400),
-    heroBannerUrl: await recompressDataUrlToFit(payload.settings.heroBannerUrl || '', 220000, 1200),
-  };
-
-  const safeAds = {
-    mid_grid: {
-      ...payload.ads.mid_grid,
-      imageUrl: await recompressDataUrlToFit(payload.ads.mid_grid.imageUrl || '', 200000, 1200),
-    },
-    bottom: {
-      ...payload.ads.bottom,
-      imageUrl: await recompressDataUrlToFit(payload.ads.bottom.imageUrl || '', 200000, 1200),
-    },
-  };
-
-  const safeProducts = await Promise.all(
-    payload.products.map(async (p) => {
-      const rawVariants = normalizeProductVariants(p.variants);
-      const totalDataSlots =
-        (p.image?.startsWith('data:image/') ? 1 : 0) +
-        rawVariants.filter((v) => v.image.startsWith('data:image/')).length;
-      const perImageBudget =
-        totalDataSlots > 0
-          ? Math.max(45000, Math.min(140000, Math.floor(600000 / totalDataSlots)))
-          : 140000;
-      const targetDim = 760;
-
-      const compressedVariants = await Promise.all(
-        rawVariants.map(async (v) => ({
-          ...v,
-          image: await recompressDataUrlToFit(v.image, perImageBudget, targetDim),
-        }))
-      );
-      const rawCover = (p.image || '').trim() || compressedVariants[0]?.image || '';
-      const compressedCover = await recompressDataUrlToFit(rawCover, perImageBudget, targetDim);
-
-      return {
-        ...p,
-        image: compressedCover,
-        variants: compressedVariants,
-      };
-    })
+  const prevConfig = previousSnapshot?.storeExistsInDb ? previousSnapshot.config : undefined;
+  const hasPrevProducts = Boolean(
+    previousSnapshot?.storeExistsInDb && Array.isArray(previousSnapshot.products)
   );
+  const prevProductMap = new Map<string, { product: Product; index: number }>();
+  if (hasPrevProducts && previousSnapshot?.products) {
+    previousSnapshot.products.forEach((p, idx) => {
+      prevProductMap.set(p.id, { product: p, index: idx });
+    });
+  }
 
   const cleanCategoryTree = normalizeCategoryTree(payload.categoryTree, payload.categories);
-  const derivedEnabledCategories = deriveEnabledCategoryNames(cleanCategoryTree);
+  const derivedEnabledCategories = deriveEnabledCategoryNames(cleanCategoryTree).slice(0, 60);
   const cleanPolicies = normalizePolicies(payload.policies);
-  const normalizedPayments = normalizePaymentMethods(payload.paymentMethods);
-  const safePaymentMethods = await Promise.all(
-    normalizedPayments.map(async (pm) => ({
-      ...pm,
-      logoUrl: await recompressDataUrlToFit(
-        pm.logoUrl || DEFAULT_PAYMENT_LOGOS[pm.id],
-        60000,
-        240
-      ),
-    }))
-  );
+  const normalizedPayments = normalizePaymentMethods(payload.paymentMethods).slice(0, 10);
+  const cleanDelivery: DeliveryConfig = { ...DEFAULT_DELIVERY_CONFIG, ...payload.delivery };
+
+  // Recompress settings images only if needed (recompressDataUrlToFit is O(1) when already <= budget)
+  const settingsChanged = !prevConfig || !areSettingsEqual(prevConfig.settings, payload.settings);
+  const safeSettingsRaw: ShopSettings = settingsChanged
+    ? {
+        ...payload.settings,
+        logoUrl: await recompressDataUrlToFit(payload.settings.logoUrl || '', 95000, 360),
+        heroBannerUrl: await recompressDataUrlToFit(payload.settings.heroBannerUrl || '', 180000, 1100),
+      }
+    : prevConfig.settings;
+  const cleanedSettings = cleanSettingsForFirestore(safeSettingsRaw);
+
+  const adsInput = {
+    mid_grid: { ...DEFAULT_ADS.mid_grid, ...(payload.ads?.mid_grid || {}) },
+    bottom: { ...DEFAULT_ADS.bottom, ...(payload.ads?.bottom || {}) },
+  };
+  const adsChanged = !prevConfig || !areAdsEqual(prevConfig.ads, adsInput);
+  const safeAds = adsChanged
+    ? {
+        mid_grid: {
+          ...adsInput.mid_grid,
+          imageUrl: await recompressDataUrlToFit(adsInput.mid_grid.imageUrl || '', 170000, 1100),
+        },
+        bottom: {
+          ...adsInput.bottom,
+          imageUrl: await recompressDataUrlToFit(adsInput.bottom.imageUrl || '', 170000, 1100),
+        },
+      }
+    : prevConfig.ads;
+
+  const paymentsChanged =
+    !prevConfig || !arePaymentMethodsEqual(prevConfig.paymentMethods, normalizedPayments);
+  const safePaymentMethods = paymentsChanged
+    ? await Promise.all(
+        normalizedPayments.map(async (pm) => ({
+          ...pm,
+          logoUrl: await recompressDataUrlToFit(
+            pm.logoUrl || DEFAULT_PAYMENT_LOGOS[pm.id],
+            55000,
+            240
+          ),
+        }))
+      )
+    : prevConfig.paymentMethods;
 
   const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
 
-  // 1. Update storeConfig/main
-  ops.push((batch) => {
-    batch.set(doc(db, 'storeConfig', 'main'), {
-      settings: cleanSettingsForFirestore(safeSettings),
-      categories: derivedEnabledCategories.slice(0, 60),
-      categoryTree: cleanCategoryTree,
-      policies: cleanPolicies,
-      paymentMethods: safePaymentMethods.slice(0, 10),
-      delivery: payload.delivery,
-      ads: safeAds,
-      updatedAt: serverTimestamp(),
-      updatedByEmail: adminEmail.slice(0, 160),
+  // 1. Smart-diff storeConfig/main
+  if (!prevConfig) {
+    ops.push((batch) => {
+      batch.set(doc(db, 'storeConfig', 'main'), {
+        settings: cleanedSettings,
+        categories: derivedEnabledCategories,
+        categoryTree: cleanCategoryTree,
+        policies: cleanPolicies,
+        paymentMethods: safePaymentMethods,
+        delivery: cleanDelivery,
+        ads: safeAds,
+        updatedAt: serverTimestamp(),
+        updatedByEmail: adminEmail.slice(0, 160),
+      });
     });
+  } else {
+    const configPatch: Record<string, unknown> = {};
+    if (!areSettingsEqual(prevConfig.settings, cleanedSettings)) {
+      configPatch.settings = cleanedSettings;
+    }
+    if (
+      !areCategoryTreesEqual(prevConfig.categoryTree, cleanCategoryTree) ||
+      !areStringArraysEqual(prevConfig.categories, derivedEnabledCategories)
+    ) {
+      configPatch.categories = derivedEnabledCategories;
+      configPatch.categoryTree = cleanCategoryTree;
+    }
+    if (!arePoliciesEqual(prevConfig.policies, cleanPolicies)) {
+      configPatch.policies = cleanPolicies;
+    }
+    if (!arePaymentMethodsEqual(prevConfig.paymentMethods, safePaymentMethods)) {
+      configPatch.paymentMethods = safePaymentMethods;
+    }
+    if (!areDeliveryConfigsEqual(prevConfig.delivery, cleanDelivery)) {
+      configPatch.delivery = cleanDelivery;
+    }
+    if (!areAdsEqual(prevConfig.ads, safeAds)) {
+      configPatch.ads = safeAds;
+    }
+
+    if (Object.keys(configPatch).length > 0) {
+      configPatch.updatedAt = serverTimestamp();
+      configPatch.updatedByEmail = adminEmail.slice(0, 160);
+      ops.push((batch) => {
+        batch.update(doc(db, 'storeConfig', 'main'), configPatch);
+      });
+    }
+  }
+
+  // 2. Smart-diff products: ONLY write new/edited products; use tiny sortOrder-only update if position shifted
+  const nextProductIdSet = new Set(payload.products.map((p) => p.id));
+  const changedProducts: Array<{ product: Product; idx: number }> = [];
+
+  payload.products.forEach((product, idx) => {
+    const prevEntry = prevProductMap.get(product.id);
+    if (!prevEntry || !areProductsEqual(prevEntry.product, product)) {
+      changedProducts.push({ product, idx });
+    } else if (prevEntry.index !== idx) {
+      ops.push((batch) => {
+        batch.update(doc(db, 'products', product.id), {
+          sortOrder: idx,
+          updatedAt: serverTimestamp(),
+        });
+      });
+    }
   });
 
-  // 2. Products upsert & delete
-  const nextProductIdSet = new Set(safeProducts.map((p) => p.id));
-  safeProducts.forEach((product, idx) => {
-    ops.push((batch) => {
-      batch.set(
-        doc(db, 'products', product.id),
-        cleanProductForFirestore(product, idx)
-      );
+  if (changedProducts.length > 0) {
+    const preparedChanged = await Promise.all(
+      changedProducts.map(async ({ product, idx }) => ({
+        docPayload: cleanProductForFirestore(await compressProductImagesForSave(product), idx),
+        id: product.id,
+      }))
+    );
+    preparedChanged.forEach(({ id, docPayload }) => {
+      ops.push((batch) => {
+        batch.set(doc(db, 'products', id), docPayload);
+      });
     });
-  });
+  }
+
   existingProductIds.forEach((oldId) => {
     if (!nextProductIdSet.has(oldId)) {
       ops.push((batch) => {
@@ -1029,13 +1466,16 @@ export async function saveAllAdminChangesToFirestore(
     }
   });
 
-  // 3. Orders status updates, creates, and deletes
-  const existingOrderMap = new Map(existingOrders.map((o) => [o.id, o]));
+  // 3. Smart-diff orders & track ONLY affected phone numbers
+  const prevOrdersBase = previousSnapshot?.orders ?? existingOrders;
+  const existingOrderMap = new Map(prevOrdersBase.map((o) => [o.id, o]));
   const nextOrderIdSet = new Set(payload.orders.map((o) => o.id));
+  const affectedPhones = new Set<string>();
 
   for (const order of payload.orders) {
     const prev = existingOrderMap.get(order.id);
     if (!prev) {
+      affectedPhones.add(order.customerPhone);
       const phoneHash = await hashNormalizedPhone(order.customerPhone);
       ops.push((batch) => {
         batch.set(
@@ -1053,6 +1493,7 @@ export async function saveAllAdminChangesToFirestore(
         });
       });
     } else if (prev.status !== order.status) {
+      affectedPhones.add(order.customerPhone);
       ops.push((batch) => {
         batch.update(doc(db, 'orders', order.id), { status: order.status });
         batch.update(doc(db, 'orderSummaries', order.id), { status: order.status });
@@ -1060,8 +1501,9 @@ export async function saveAllAdminChangesToFirestore(
     }
   }
 
-  for (const oldOrder of existingOrders) {
+  for (const oldOrder of prevOrdersBase) {
     if (!nextOrderIdSet.has(oldOrder.id)) {
+      affectedPhones.add(oldOrder.customerPhone);
       ops.push((batch) => {
         batch.delete(doc(db, 'orders', oldOrder.id));
         batch.delete(doc(db, 'orderSummaries', oldOrder.id));
@@ -1069,28 +1511,39 @@ export async function saveAllAdminChangesToFirestore(
     }
   }
 
-  // 4. Recompute parcelStats for affected phones
-  const affectedPhones = new Set<string>([
-    ...payload.orders.map((o) => o.customerPhone),
-    ...existingOrders.map((o) => o.customerPhone),
-  ]);
-  const parcelStatsMap = await computeParcelStatsByPhoneHash(payload.orders);
-
-  for (const rawPhone of affectedPhones) {
-    const hash = await hashNormalizedPhone(rawPhone);
-    const stats = parcelStatsMap.get(hash);
-    if (stats) {
-      ops.push((batch) => {
-        batch.set(doc(db, 'parcelStats', hash), {
-          ...stats,
-          updatedAt: serverTimestamp(),
-        });
-      });
-    } else {
-      ops.push((batch) => {
-        batch.delete(doc(db, 'parcelStats', hash));
-      });
+  // 4. Recompute parcelStats ONLY for phones affected by added/updated/deleted orders
+  if (affectedPhones.size > 0) {
+    const targetHashes = new Set(
+      await Promise.all(Array.from(affectedPhones).map((ph) => hashNormalizedPhone(ph)))
+    );
+    const relevantOrders: Order[] = [];
+    for (const order of payload.orders) {
+      const h = await hashNormalizedPhone(order.customerPhone);
+      if (targetHashes.has(h)) {
+        relevantOrders.push(order);
+      }
     }
+    const parcelStatsMap = await computeParcelStatsByPhoneHash(relevantOrders);
+
+    for (const hash of targetHashes) {
+      const stats = parcelStatsMap.get(hash);
+      if (stats) {
+        ops.push((batch) => {
+          batch.set(doc(db, 'parcelStats', hash), {
+            ...stats,
+            updatedAt: serverTimestamp(),
+          });
+        });
+      } else {
+        ops.push((batch) => {
+          batch.delete(doc(db, 'parcelStats', hash));
+        });
+      }
+    }
+  }
+
+  if (ops.length === 0) {
+    return;
   }
 
   // Commit in chunks of 350 to stay comfortably under Firestore 500-write batch limit

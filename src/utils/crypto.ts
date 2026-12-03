@@ -328,19 +328,19 @@ function renderImageElementToBestDataUrl(
     throw new Error('ছবি প্রসেস করার জন্য ক্যানভাস পাওয়া যায়নি।');
   }
 
-  const dimScales = [1, 0.82, 0.66, 0.52, 0.4];
+  const dimScales = [1, 0.8, 0.64, 0.5, 0.36];
   const qualitySteps = [
-    Math.min(0.92, Math.max(0.5, initialQuality)),
-    0.74,
-    0.62,
-    0.5,
-    0.38,
+    Math.min(0.9, Math.max(0.45, initialQuality)),
+    0.72,
+    0.6,
+    0.48,
+    0.36,
   ];
 
   let lastCandidate = '';
 
   for (const scale of dimScales) {
-    const cap = Math.max(240, Math.round(maxDimension * scale));
+    const cap = Math.max(180, Math.round(maxDimension * scale));
     let width = img.naturalWidth || img.width || cap;
     let height = img.naturalHeight || img.height || cap;
 
@@ -391,9 +391,9 @@ function renderImageElementToBestDataUrl(
 
 export function compressImageToDataUrl(
   file: File,
-  maxDimension = 760,
-  quality = 0.78,
-  maxDataUrlLength = 140000
+  maxDimension = 640,
+  quality = 0.74,
+  maxDataUrlLength = 85000
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -424,8 +424,8 @@ export function compressImageToDataUrl(
 
 export function recompressDataUrlToFit(
   dataUrl: string,
-  maxDataUrlLength = 140000,
-  maxDimension = 760
+  maxDataUrlLength = 85000,
+  maxDimension = 640
 ): Promise<string> {
   if (
     !dataUrl ||
@@ -444,7 +444,7 @@ export function recompressDataUrlToFit(
           renderImageElementToBestDataUrl(
             img,
             maxDimension,
-            0.82,
+            0.74,
             maxDataUrlLength
           )
         );

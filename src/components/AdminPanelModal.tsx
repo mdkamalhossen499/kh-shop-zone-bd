@@ -258,10 +258,10 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       });
       setIsDirty(false);
       setShowUnsavedPrompt(false);
-      onNotify('সব পরিবর্তন Firebase-এ সেভ হয়ে লাইভ হোমপেজে আপডেট হয়েছে!');
+      onNotify('তাৎক্ষণিক সেভ সম্পন্ন হয়েছে — ব্যাকগ্রাউন্ডে Firebase-এ সিংক হচ্ছে!');
       return true;
     } catch {
-      onNotify('Firebase-এ সেভ করতে সমস্যা হয়েছে — অনুগ্রহ করে আবার চেষ্টা করুন');
+      onNotify('সেভ করতে সমস্যা হয়েছে — অনুগ্রহ করে আবার চেষ্টা করুন');
       return false;
     } finally {
       setIsSaving(false);
@@ -291,9 +291,9 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     try {
       const dataUrl = await compressImageToDataUrl(
         file,
-        options.maxDimension ?? 760,
-        options.quality ?? 0.78,
-        options.maxDataUrlLength ?? 140000
+        options.maxDimension ?? 640,
+        options.quality ?? 0.74,
+        options.maxDataUrlLength ?? 85000
       );
       onResult(dataUrl);
       onNotify('সম্পূর্ণ ছবি অপ্টিমাইজ করে সংযুক্ত হয়েছে — লাইভ করতে "পরিবর্তন সেভ করুন" ক্লিক করুন');
@@ -626,15 +626,15 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       }
 
       const estimatedTotal = filledExisting.length + batchFiles.length;
-      const perImageLimit = estimatedTotal > 3 ? 90000 : estimatedTotal > 1 ? 115000 : 140000;
-      const targetDim = 760;
+      const perImageLimit = estimatedTotal > 3 ? 55000 : estimatedTotal > 1 ? 68000 : 85000;
+      const targetDim = 640;
 
       const uploaded: ProductVariant[] = [];
       for (let i = 0; i < batchFiles.length; i++) {
         const dataUrl = await compressImageToDataUrl(
           batchFiles[i],
           targetDim,
-          0.78,
+          0.74,
           perImageLimit
         );
         uploaded.push({
@@ -2156,8 +2156,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                       {(productForm.variants || []).map((variant, idx) => {
                         const isPrimary = idx === 0;
                         const variantCount = (productForm.variants || []).length;
-                        const slotBudget = variantCount > 3 ? 90000 : variantCount > 1 ? 115000 : 140000;
-                        const slotDim = 760;
+                        const slotBudget = variantCount > 3 ? 55000 : variantCount > 1 ? 68000 : 85000;
+                        const slotDim = 640;
 
                         return (
                           <div
@@ -2248,7 +2248,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                                           (image) => handleUpdateVariantField(variant.id, { image }),
                                           {
                                             maxDimension: slotDim,
-                                            quality: 0.78,
+                                            quality: 0.74,
                                             maxDataUrlLength: slotBudget,
                                           }
                                         )

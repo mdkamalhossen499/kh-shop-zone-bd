@@ -12,7 +12,7 @@ interface ProductCardProps {
   onOrderNow: (product: Product, selectedSize?: string) => void;
 }
 
-export const ProductCard: React.FC<ProductCardProps> = ({
+export const ProductCard: React.FC<ProductCardProps> = React.memo(({
   product,
   priority = false,
   onViewDetails,
@@ -168,4 +168,4 @@ export const ProductCard: React.FC<ProductCardProps> = ({
       </div>
     </article>
   );
-};
+});

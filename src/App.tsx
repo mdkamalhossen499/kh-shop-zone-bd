@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Search,
   X,
@@ -39,9 +39,13 @@ import {
   testFirestoreConnection,
 } from './firebase';
 import {
+  AdminSaveSnapshot,
+  areProductListsEqual,
+  areStoreConfigsEqual,
   cloneDefaultCategoryTree,
   cloneDefaultPolicies,
   deriveEnabledCategoryNames,
+  normalizeAdminPayloadForClient,
   normalizeCategoryTree,
   normalizePolicies,
   prefetchProductsViaRest,
@@ -50,11 +54,14 @@ import {
   readCachedStoreConfig,
   saveAllAdminChangesToFirestore,
   seedInitialStoreToFirestore,
+  StoreConfigDoc,
   subscribeToAdminOrders,
   subscribeToProducts,
   subscribeToPublicStoreConfig,
   writeCachedProducts,
+  writeCachedProductsIdle,
   writeCachedStoreConfig,
+  writeCachedStoreConfigIdle,
 } from './services/firestoreStore';
 import { Header } from './components/Header';
 import { HeroBanner } from './components/HeroBanner';
@@ -178,6 +185,24 @@ export default function App() {
   const secretClickTimesRef = useRef<number[]>([]);
   const liveConfigArrivedRef = useRef(false);
   const liveProductsArrivedRef = useRef(false);
+  const storeConfigLoadedRef = useRef(Boolean(initialCachedConfig));
+  const productsLoadedRef = useRef(initialCachedProducts !== null);
+  const pendingBackgroundSyncsRef = useRef(0);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const snapshotStateRef = useRef<AdminSaveSnapshot>({
+    storeExistsInDb: Boolean(initialCachedConfig),
+    config: initialCachedConfig ?? {
+      settings: INITIAL_SHELL_SETTINGS,
+      categories: [],
+      categoryTree: [],
+      policies: cloneDefaultPolicies(),
+      paymentMethods: DEFAULT_PAYMENT_METHODS,
+      delivery: DEFAULT_DELIVERY_CONFIG,
+      ads: INITIAL_SHELL_ADS,
+    },
+    products: initialCachedProducts ?? [],
+    orders: [],
+  });
 
   // Toast notification
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -235,19 +260,12 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
 
-    if (!initialCachedConfig) {
-      prefetchPublicStoreConfigViaRest().then((data) => {
-        if (cancelled || !data || liveConfigArrivedRef.current) return;
-        setStoreExistsInDb(data.existsInDb);
-        if (data.existsInDb) {
-          setSettings(data.settings);
-          setCategories(data.categories);
-          setCategoryTree(data.categoryTree);
-          setPolicies(data.policies);
-          setPaymentMethods(data.paymentMethods);
-          setDelivery(data.delivery);
-          setAds(data.ads);
-          writeCachedStoreConfig({
+    const applyIncomingConfig = (data: StoreConfigDoc & { existsInDb: boolean }) => {
+      // Never let stale pre-commit Firestore snapshots overwrite optimistic admin saves
+      if (pendingBackgroundSyncsRef.current > 0) return;
+
+      const nextConfig: StoreConfigDoc = data.existsInDb
+        ? {
             settings: data.settings,
             categories: data.categories,
             categoryTree: data.categoryTree,
@@ -255,56 +273,64 @@ export default function App() {
             paymentMethods: data.paymentMethods,
             delivery: data.delivery,
             ads: data.ads,
-          });
-        } else {
-          setSettings(INITIAL_SHELL_SETTINGS);
-          setCategories([]);
-          setCategoryTree([]);
-          setPolicies(cloneDefaultPolicies());
-          setPaymentMethods(DEFAULT_PAYMENT_METHODS);
-          setDelivery(DEFAULT_DELIVERY_CONFIG);
-          setAds(INITIAL_SHELL_ADS);
-          writeCachedStoreConfig(null);
-        }
+          }
+        : {
+            settings: INITIAL_SHELL_SETTINGS,
+            categories: [],
+            categoryTree: [],
+            policies: cloneDefaultPolicies(),
+            paymentMethods: DEFAULT_PAYMENT_METHODS,
+            delivery: DEFAULT_DELIVERY_CONFIG,
+            ads: INITIAL_SHELL_ADS,
+          };
+
+      const isIdenticalToCurrent =
+        storeConfigLoadedRef.current &&
+        snapshotStateRef.current.storeExistsInDb === data.existsInDb &&
+        snapshotStateRef.current.config &&
+        (!data.existsInDb || areStoreConfigsEqual(snapshotStateRef.current.config, nextConfig));
+
+      if (isIdenticalToCurrent) {
+        return;
+      }
+
+      storeConfigLoadedRef.current = true;
+      snapshotStateRef.current = {
+        ...snapshotStateRef.current,
+        storeExistsInDb: data.existsInDb,
+        config: nextConfig,
+      };
+
+      startTransition(() => {
+        setStoreExistsInDb(data.existsInDb);
+        setSettings(nextConfig.settings);
+        setCategories(nextConfig.categories);
+        setCategoryTree(nextConfig.categoryTree);
+        setPolicies(nextConfig.policies);
+        setPaymentMethods(nextConfig.paymentMethods);
+        setDelivery(nextConfig.delivery);
+        setAds(nextConfig.ads);
         setStoreConfigLoaded(true);
+      });
+
+      writeCachedStoreConfigIdle(data.existsInDb ? nextConfig : null);
+    };
+
+    if (!initialCachedConfig) {
+      prefetchPublicStoreConfigViaRest().then((data) => {
+        if (cancelled || !data || liveConfigArrivedRef.current) return;
+        applyIncomingConfig(data);
       });
     }
 
     const unsubscribe = subscribeToPublicStoreConfig(
       (data) => {
         liveConfigArrivedRef.current = true;
-        setStoreExistsInDb(data.existsInDb);
-        if (data.existsInDb) {
-          setSettings(data.settings);
-          setCategories(data.categories);
-          setCategoryTree(data.categoryTree);
-          setPolicies(data.policies);
-          setPaymentMethods(data.paymentMethods);
-          setDelivery(data.delivery);
-          setAds(data.ads);
-          writeCachedStoreConfig({
-            settings: data.settings,
-            categories: data.categories,
-            categoryTree: data.categoryTree,
-            policies: data.policies,
-            paymentMethods: data.paymentMethods,
-            delivery: data.delivery,
-            ads: data.ads,
-          });
-        } else {
-          setSettings(INITIAL_SHELL_SETTINGS);
-          setCategories([]);
-          setCategoryTree([]);
-          setPolicies(cloneDefaultPolicies());
-          setPaymentMethods(DEFAULT_PAYMENT_METHODS);
-          setDelivery(DEFAULT_DELIVERY_CONFIG);
-          setAds(INITIAL_SHELL_ADS);
-          writeCachedStoreConfig(null);
-        }
-        setStoreConfigLoaded(true);
+        applyIncomingConfig(data);
       },
       (err) => {
         console.error('Store config subscription error:', err);
+        storeConfigLoadedRef.current = true;
         setStoreConfigLoaded(true);
       }
     );
@@ -318,24 +344,47 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
 
+    const applyIncomingProducts = (incomingProducts: Product[]) => {
+      // Never let stale pre-commit Firestore snapshots overwrite optimistic admin saves
+      if (pendingBackgroundSyncsRef.current > 0) return;
+
+      if (
+        productsLoadedRef.current &&
+        snapshotStateRef.current.products &&
+        areProductListsEqual(snapshotStateRef.current.products, incomingProducts)
+      ) {
+        return;
+      }
+
+      productsLoadedRef.current = true;
+      snapshotStateRef.current = {
+        ...snapshotStateRef.current,
+        products: incomingProducts,
+      };
+
+      startTransition(() => {
+        setProducts(incomingProducts);
+        setProductsLoaded(true);
+      });
+
+      writeCachedProductsIdle(incomingProducts);
+    };
+
     if (initialCachedProducts === null) {
       prefetchProductsViaRest().then((fastProducts) => {
         if (cancelled || !fastProducts || liveProductsArrivedRef.current) return;
-        setProducts(fastProducts);
-        writeCachedProducts(fastProducts);
-        setProductsLoaded(true);
+        applyIncomingProducts(fastProducts);
       });
     }
 
     const unsubscribe = subscribeToProducts(
       (liveProducts) => {
         liveProductsArrivedRef.current = true;
-        setProducts(liveProducts);
-        writeCachedProducts(liveProducts);
-        setProductsLoaded(true);
+        applyIncomingProducts(liveProducts);
       },
       (err) => {
         console.error('Products subscription error:', err);
+        productsLoadedRef.current = true;
         setProductsLoaded(true);
       }
     );
@@ -370,12 +419,23 @@ export default function App() {
   // Subscribe to Admin Orders ONLY when verified Admin is unlocked
   useEffect(() => {
     if (!isAuthReady || !isAdminUnlocked || !isAuthorizedAdminUser(adminUser)) {
+      snapshotStateRef.current = {
+        ...snapshotStateRef.current,
+        orders: [],
+      };
       setAdminOrders([]);
       return;
     }
     const unsubscribe = subscribeToAdminOrders(
       (liveOrders) => {
-        setAdminOrders(liveOrders);
+        if (pendingBackgroundSyncsRef.current > 0) return;
+        snapshotStateRef.current = {
+          ...snapshotStateRef.current,
+          orders: liveOrders,
+        };
+        startTransition(() => {
+          setAdminOrders(liveOrders);
+        });
       },
       (err) => {
         console.error('Admin orders subscription error:', err);
@@ -526,14 +586,19 @@ export default function App() {
     };
   };
 
-  const handleCardAddToCart = (product: Product, selectedSize?: string) => {
+  const handleCardViewDetails = useCallback((p: Product) => {
+    setActiveProductAction('details');
+    setActiveProduct(p);
+  }, []);
+
+  const handleCardAddToCart = useCallback((product: Product, selectedSize?: string) => {
     const entry = getDefaultCardEntry(product, selectedSize);
     appendEntriesToCart(product, [entry]);
     const metaParts = [entry.variantLabel, entry.selectedSize].filter(Boolean).join(', ');
     showToast(`"${product.name}${metaParts ? ` (${metaParts})` : ''}" কার্টে যোগ করা হয়েছে`);
-  };
+  }, []);
 
-  const handleCardOrderNow = (product: Product, selectedSize?: string) => {
+  const handleCardOrderNow = useCallback((product: Product, selectedSize?: string) => {
     if (product.variants && product.variants.length > 1) {
       setActiveProductAction('order');
       setActiveProduct(product);
@@ -542,7 +607,7 @@ export default function App() {
     const entry = getDefaultCardEntry(product, selectedSize);
     appendEntriesToCart(product, [entry]);
     setIsCheckoutOpen(true);
-  };
+  }, []);
 
   const handleModalAddToCart = (product: Product, entries: VariantOrderEntry[]) => {
     appendEntriesToCart(product, entries);
@@ -741,7 +806,7 @@ export default function App() {
     showToast('অ্যাডমিন প্যানেল থেকে লগআউট সম্পন্ন');
   };
 
-  const handleSaveAllAdminChanges = async (payload: {
+  const applyOptimisticAndSyncInBackground = (payload: {
     settings: ShopSettings;
     categories: string[];
     categoryTree: CategoryConfig[];
@@ -753,17 +818,84 @@ export default function App() {
     orders: Order[];
   }) => {
     const email = adminUser?.email || '';
-    const existingProductIds = storeExistsInDb ? products.map((p) => p.id) : [];
-    await saveAllAdminChangesToFirestore(
-      payload,
-      existingProductIds,
-      adminOrders,
-      email
-    );
+    const prevSnapshot: AdminSaveSnapshot = {
+      storeExistsInDb: snapshotStateRef.current.storeExistsInDb,
+      config: snapshotStateRef.current.config,
+      products: snapshotStateRef.current.products,
+      orders: snapshotStateRef.current.orders,
+    };
+
+    const normalized = normalizeAdminPayloadForClient(payload);
+
+    // 1. Instant 0ms optimistic update in React state & localStorage cache
+    storeConfigLoadedRef.current = true;
+    productsLoadedRef.current = true;
+    snapshotStateRef.current = {
+      storeExistsInDb: true,
+      config: normalized.config,
+      products: normalized.products,
+      orders: normalized.orders,
+    };
+
+    setStoreExistsInDb(true);
+    setStoreConfigLoaded(true);
+    setProductsLoaded(true);
+    setSettings(normalized.config.settings);
+    setCategories(normalized.config.categories);
+    setCategoryTree(normalized.config.categoryTree);
+    setPolicies(normalized.config.policies);
+    setPaymentMethods(normalized.config.paymentMethods);
+    setDelivery(normalized.config.delivery);
+    setAds(normalized.config.ads);
+    setProducts(normalized.products);
+    setAdminOrders(normalized.orders);
+
+    writeCachedStoreConfig(normalized.config);
+    writeCachedProducts(normalized.products);
+
+    // 2. Non-blocking serialized background diff-sync to Firestore
+    const existingIdsForDiff = prevSnapshot.storeExistsInDb
+      ? (prevSnapshot.products || []).map((p) => p.id)
+      : [];
+    const existingOrdersForDiff = prevSnapshot.orders || [];
+
+    pendingBackgroundSyncsRef.current += 1;
+    saveQueueRef.current = saveQueueRef.current.then(async () => {
+      try {
+        await saveAllAdminChangesToFirestore(
+          payload,
+          existingIdsForDiff,
+          existingOrdersForDiff,
+          email,
+          prevSnapshot
+        );
+      } catch (err) {
+        console.error('Background Firestore sync error:', err);
+        showToast('লোকাল সেভ সম্পন্ন, তবে Firebase-এ সিংক করতে সমস্যা হয়েছে — পুনরায় সেভ করুন');
+      } finally {
+        pendingBackgroundSyncsRef.current = Math.max(
+          0,
+          pendingBackgroundSyncsRef.current - 1
+        );
+      }
+    });
+  };
+
+  const handleSaveAllAdminChanges = async (payload: {
+    settings: ShopSettings;
+    categories: string[];
+    categoryTree: CategoryConfig[];
+    policies: PolicyPageConfig[];
+    products: Product[];
+    paymentMethods: PaymentMethodConfig[];
+    delivery: DeliveryConfig;
+    ads: { mid_grid: AdSlotConfig; bottom: AdSlotConfig };
+    orders: Order[];
+  }) => {
+    applyOptimisticAndSyncInBackground(payload);
   };
 
   const handleImportBackup = async (payload: StoreBackupPayload) => {
-    const email = adminUser?.email || '';
     const mergedSettings: ShopSettings = {
       ...DEFAULT_SHOP_SETTINGS,
       ...payload.settings,
@@ -778,48 +910,35 @@ export default function App() {
     };
     const nextTree = normalizeCategoryTree(payload.categoryTree, payload.categories);
     const nextPolicies = normalizePolicies(payload.policies);
-    const existingProductIds = storeExistsInDb ? products.map((p) => p.id) : [];
-    await saveAllAdminChangesToFirestore(
-      {
-        settings: mergedSettings,
-        categories: deriveEnabledCategoryNames(nextTree),
-        categoryTree: nextTree,
-        policies: nextPolicies,
-        products: payload.products,
-        paymentMethods: payload.paymentMethods || paymentMethods,
-        delivery: payload.delivery
-          ? { ...DEFAULT_DELIVERY_CONFIG, ...payload.delivery }
-          : delivery,
-        ads: payload.ads || ads,
-        orders: payload.orders || adminOrders,
-      },
-      existingProductIds,
-      adminOrders,
-      email
-    );
+    applyOptimisticAndSyncInBackground({
+      settings: mergedSettings,
+      categories: deriveEnabledCategoryNames(nextTree),
+      categoryTree: nextTree,
+      policies: nextPolicies,
+      products: payload.products,
+      paymentMethods: payload.paymentMethods || paymentMethods,
+      delivery: payload.delivery
+        ? { ...DEFAULT_DELIVERY_CONFIG, ...payload.delivery }
+        : delivery,
+      ads: payload.ads || ads,
+      orders: payload.orders || adminOrders,
+    });
   };
 
   const handleResetDemo = async (): Promise<StoreBackupPayload> => {
-    const email = adminUser?.email || '';
-    const existingProductIds = storeExistsInDb ? products.map((p) => p.id) : [];
     const defaultTree = cloneDefaultCategoryTree();
     const defaultPolicies = cloneDefaultPolicies();
-    await saveAllAdminChangesToFirestore(
-      {
-        settings: DEFAULT_SHOP_SETTINGS,
-        categories: DEFAULT_CATEGORIES,
-        categoryTree: defaultTree,
-        policies: defaultPolicies,
-        products: DEFAULT_PRODUCTS,
-        paymentMethods: DEFAULT_PAYMENT_METHODS,
-        delivery: DEFAULT_DELIVERY_CONFIG,
-        ads: DEFAULT_ADS,
-        orders: DEFAULT_ORDERS,
-      },
-      existingProductIds,
-      adminOrders,
-      email
-    );
+    applyOptimisticAndSyncInBackground({
+      settings: DEFAULT_SHOP_SETTINGS,
+      categories: DEFAULT_CATEGORIES,
+      categoryTree: defaultTree,
+      policies: defaultPolicies,
+      products: DEFAULT_PRODUCTS,
+      paymentMethods: DEFAULT_PAYMENT_METHODS,
+      delivery: DEFAULT_DELIVERY_CONFIG,
+      ads: DEFAULT_ADS,
+      orders: DEFAULT_ORDERS,
+    });
     return {
       version: 6,
       exportedAt: new Date().toISOString(),
@@ -1095,12 +1214,9 @@ export default function App() {
                       key={product.id}
                       product={product}
                       priority
-                      onViewDetails={(p) => {
-                        setActiveProductAction('details');
-                        setActiveProduct(p);
-                      }}
-                      onAddToCart={(p, sz) => handleCardAddToCart(p, sz)}
-                      onOrderNow={(p, sz) => handleCardOrderNow(p, sz)}
+                      onViewDetails={handleCardViewDetails}
+                      onAddToCart={handleCardAddToCart}
+                      onOrderNow={handleCardOrderNow}
                     />
                   ))}
                 </div>
@@ -1113,12 +1229,9 @@ export default function App() {
                       <ProductCard
                         key={product.id}
                         product={product}
-                        onViewDetails={(p) => {
-                          setActiveProductAction('details');
-                          setActiveProduct(p);
-                        }}
-                        onAddToCart={(p, sz) => handleCardAddToCart(p, sz)}
-                        onOrderNow={(p, sz) => handleCardOrderNow(p, sz)}
+                        onViewDetails={handleCardViewDetails}
+                        onAddToCart={handleCardAddToCart}
+                        onOrderNow={handleCardOrderNow}
                       />
                     ))}
                   </div>
