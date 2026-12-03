@@ -77,7 +77,10 @@ export const ProductCard: React.FC<ProductCardProps> = ({
       <div className="p-3 sm:p-4 flex-1 flex flex-col justify-between gap-2.5">
         <div className="space-y-1.5">
           <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 font-medium truncate">
-            <span className="truncate">{product.category}</span>
+            <span className="truncate">
+              {product.category}
+              {product.subcategory ? ` › ${product.subcategory}` : ''}
+            </span>
             {product.label && (
               <>
                 <span aria-hidden="true">·</span>

@@ -6,7 +6,9 @@
       "type": "object",
       "properties": {
         "settings": { "type": "object", "description": "Shop branding, hero banner, support, welcome popup, and WhatsApp settings" },
-        "categories": { "type": "array", "description": "Product category names" },
+        "categories": { "type": "array", "description": "Active product main category names" },
+        "categoryTree": { "type": "array", "description": "Hierarchical main categories with enabled toggles and subcategories" },
+        "policies": { "type": "array", "description": "Editable policy pages with English titles and Bengali rich-text HTML content" },
         "paymentMethods": { "type": "array", "description": "Enabled payment gateways and instructions" },
         "delivery": { "type": "object", "description": "Delivery charges, zones, COD/advance rules, and size templates" },
         "ads": { "type": "object", "description": "Mid-grid and bottom advertisement slot configurations" },
@@ -23,6 +25,7 @@
         "id": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "name": { "type": "string", "minLength": 1, "maxLength": 200 },
         "category": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "subcategory": { "type": "string", "maxLength": 100 },
         "price": { "type": "number" },
         "oldPrice": { "type": "number" },
         "image": { "type": "string", "maxLength": 600000 },

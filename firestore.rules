@@ -45,7 +45,7 @@ service cloud.firestore {
     // 3. Entity Validation Blueprints
     function isValidStoreConfig(data) {
       return data.keys().hasAll(['settings', 'categories', 'paymentMethods', 'delivery', 'ads', 'updatedAt'])
-        && data.keys().hasOnly(['settings', 'categories', 'paymentMethods', 'delivery', 'ads', 'updatedAt', 'updatedByEmail'])
+        && data.keys().hasOnly(['settings', 'categories', 'categoryTree', 'policies', 'paymentMethods', 'delivery', 'ads', 'updatedAt', 'updatedByEmail'])
         && data.settings is map
         && data.settings.shopName is string
         && data.settings.shopName.size() >= 1
@@ -53,6 +53,8 @@ service cloud.firestore {
         && data.categories is list
         && data.categories.size() <= 60
         && (data.categories.size() == 0 || data.categories[0] is string)
+        && (!('categoryTree' in data) || (data.categoryTree is list && data.categoryTree.size() <= 60 && (data.categoryTree.size() == 0 || data.categoryTree[0] is map)))
+        && (!('policies' in data) || (data.policies is list && data.policies.size() <= 10 && (data.policies.size() == 0 || data.policies[0] is map)))
         && data.paymentMethods is list
         && data.paymentMethods.size() <= 10
         && (data.paymentMethods.size() == 0 || data.paymentMethods[0] is map)
@@ -64,7 +66,7 @@ service cloud.firestore {
 
     function isValidProduct(data, productId) {
       return data.keys().hasAll(['id', 'name', 'category', 'price', 'image', 'description', 'inStock', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'name', 'category', 'price', 'oldPrice', 'image', 'variants', 'description', 'inStock', 'label', 'sizes', 'sortOrder', 'isPublic', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'category', 'subcategory', 'price', 'oldPrice', 'image', 'variants', 'description', 'inStock', 'label', 'sizes', 'sortOrder', 'isPublic', 'updatedAt'])
         && data.id is string
         && data.id == productId
         && data.name is string
@@ -73,6 +75,7 @@ service cloud.firestore {
         && data.category is string
         && data.category.size() >= 1
         && data.category.size() <= 100
+        && (!('subcategory' in data) || (data.subcategory is string && data.subcategory.size() <= 100))
         && data.price is number
         && data.price >= 0
         && (!('oldPrice' in data) || data.oldPrice == null || (data.oldPrice is number && data.oldPrice >= 0))
@@ -181,7 +184,7 @@ service cloud.firestore {
         && isValidId(configId)
         && configId == 'main'
         && isValidStoreConfig(incoming())
-        && incoming().diff(existing()).affectedKeys().hasOnly(['settings', 'categories', 'paymentMethods', 'delivery', 'ads', 'updatedAt', 'updatedByEmail']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['settings', 'categories', 'categoryTree', 'policies', 'paymentMethods', 'delivery', 'ads', 'updatedAt', 'updatedByEmail']);
       allow delete: if false;
     }
 
@@ -194,7 +197,7 @@ service cloud.firestore {
         && isValidId(productId)
         && isValidProduct(incoming(), productId)
         && incoming().id == existing().id
-        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'price', 'oldPrice', 'image', 'variants', 'description', 'inStock', 'label', 'sizes', 'sortOrder', 'isPublic', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'subcategory', 'price', 'oldPrice', 'image', 'variants', 'description', 'inStock', 'label', 'sizes', 'sortOrder', 'isPublic', 'updatedAt']);
       allow delete: if isAdmin() && isValidId(productId);
     }
 

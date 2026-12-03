@@ -169,7 +169,10 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
         {/* Top Bar */}
         <div className="flex items-center justify-between px-4 sm:px-6 py-3.5 border-b border-slate-200 dark:border-slate-800 shrink-0 bg-white dark:bg-slate-900">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400 flex items-center gap-1.5 truncate">
-            <span>{product.category}</span>
+            <span className="truncate">
+              {product.category}
+              {product.subcategory ? ` › ${product.subcategory}` : ''}
+            </span>
             {product.label && (
               <>
                 <span aria-hidden="true">·</span>

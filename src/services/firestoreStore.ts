@@ -14,29 +14,37 @@ import { db, handleFirestoreError, OperationType } from '../firebase';
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
   AdSlotConfig,
+  CategoryConfig,
   CustomerParcelStats,
   DeliveryConfig,
   Order,
   OrderStatus,
   PaymentMethodConfig,
+  PolicyPageConfig,
   Product,
   ProductVariant,
   ShopSettings,
+  SubcategoryConfig,
 } from '../types/store';
 import {
   DEFAULT_ADS,
   DEFAULT_CATEGORIES,
+  DEFAULT_CATEGORY_TREE,
   DEFAULT_DELIVERY_CONFIG,
   DEFAULT_ORDERS,
   DEFAULT_PAYMENT_METHODS,
+  DEFAULT_POLICIES,
   DEFAULT_PRODUCTS,
   DEFAULT_SHOP_SETTINGS,
 } from '../data/defaultStore';
 import { normalizeBDPhone, recompressDataUrlToFit } from '../utils/crypto';
+import { sanitizePolicyHtml } from '../utils/sanitizeHtml';
 
 export interface StoreConfigDoc {
   settings: ShopSettings;
   categories: string[];
+  categoryTree: CategoryConfig[];
+  policies: PolicyPageConfig[];
   paymentMethods: PaymentMethodConfig[];
   delivery: DeliveryConfig;
   ads: {
@@ -73,6 +81,140 @@ export interface ParcelStatsDoc {
 const STORE_CONFIG_CACHE_KEY = 'kh_public_store_config_cache_v1';
 const PRODUCTS_CACHE_KEY = 'kh_public_products_cache_v1';
 
+const LEGACY_GENERIC_CATEGORY_NAMES = new Set([
+  'ইলেকট্রনিক্স',
+  'পোশাক ও ফ্যাশন',
+  'ফ্যাশন ও ব্যাগ',
+  'স্কিনকেয়ার',
+  'হোম ও ডেস্ক',
+  'গিফট ও এক্সেসরিজ',
+]);
+
+export function cloneDefaultCategoryTree(): CategoryConfig[] {
+  return DEFAULT_CATEGORY_TREE.map((cat) => ({
+    ...cat,
+    subcategories: cat.subcategories.map((sub) => ({ ...sub })),
+  }));
+}
+
+export function normalizeCategoryTree(
+  rawTree: unknown,
+  legacyCategories?: unknown
+): CategoryConfig[] {
+  if (Array.isArray(rawTree)) {
+    const seenIds = new Set<string>();
+    return rawTree
+      .filter(
+        (c): c is Partial<CategoryConfig> =>
+          Boolean(c && typeof c === 'object' && typeof (c as CategoryConfig).name === 'string')
+      )
+      .map((c, idx) => {
+        const cleanName = (c.name || '').trim().slice(0, 100);
+        if (!cleanName) return null;
+        let id =
+          typeof c.id === 'string' && c.id.trim()
+            ? c.id.trim().slice(0, 64)
+            : `cat-${idx + 1}`;
+        if (seenIds.has(id)) id = `${id}-${idx + 1}`;
+        seenIds.add(id);
+
+        const rawSubs: unknown[] = Array.isArray(c.subcategories) ? c.subcategories : [];
+        const subSeen = new Set<string>();
+        const subcategories: SubcategoryConfig[] = rawSubs
+          .filter(
+            (s): s is Partial<SubcategoryConfig> =>
+              Boolean(
+                s && typeof s === 'object' && typeof (s as SubcategoryConfig).name === 'string'
+              )
+          )
+          .map((s, sIdx) => {
+            const subName = (s.name || '').trim().slice(0, 100);
+            if (!subName) return null;
+            let subId =
+              typeof s.id === 'string' && s.id.trim()
+                ? s.id.trim().slice(0, 64)
+                : `${id}-sub-${sIdx + 1}`;
+            if (subSeen.has(subId)) subId = `${subId}-${sIdx + 1}`;
+            subSeen.add(subId);
+            return {
+              id: subId,
+              name: subName,
+              enabled: s.enabled !== false,
+            };
+          })
+          .filter((s): s is SubcategoryConfig => s !== null)
+          .slice(0, 60);
+
+        return {
+          id,
+          name: cleanName,
+          enabled: c.enabled !== false,
+          subcategories,
+        };
+      })
+      .filter((c): c is CategoryConfig => c !== null)
+      .slice(0, 60);
+  }
+
+  // Upgrade existing stores smoothly to the 8-category structure while keeping any custom non-legacy categories
+  const base = cloneDefaultCategoryTree();
+  if (Array.isArray(legacyCategories)) {
+    const existingNames = new Set(base.map((c) => c.name));
+    legacyCategories.forEach((item, idx) => {
+      if (typeof item !== 'string') return;
+      const name = item.trim().slice(0, 100);
+      if (
+        name &&
+        !existingNames.has(name) &&
+        !LEGACY_GENERIC_CATEGORY_NAMES.has(name)
+      ) {
+        existingNames.add(name);
+        base.push({
+          id: `cat-custom-${idx + 1}`,
+          name,
+          enabled: true,
+          subcategories: [],
+        });
+      }
+    });
+  }
+  return base.slice(0, 60);
+}
+
+export function deriveEnabledCategoryNames(tree: CategoryConfig[]): string[] {
+  return tree.filter((c) => c.enabled && c.name.trim()).map((c) => c.name.trim());
+}
+
+export function cloneDefaultPolicies(): PolicyPageConfig[] {
+  return DEFAULT_POLICIES.map((p) => ({ ...p }));
+}
+
+export function normalizePolicies(rawPolicies: unknown): PolicyPageConfig[] {
+  const byId = new Map<string, Partial<PolicyPageConfig>>();
+  if (Array.isArray(rawPolicies)) {
+    rawPolicies.forEach((item) => {
+      if (item && typeof item === 'object' && typeof (item as PolicyPageConfig).id === 'string') {
+        byId.set((item as PolicyPageConfig).id, item as Partial<PolicyPageConfig>);
+      }
+    });
+  }
+
+  return DEFAULT_POLICIES.map((def) => {
+    const found = byId.get(def.id);
+    const rawHtml = typeof found?.contentHtml === 'string' ? found.contentHtml : def.contentHtml;
+    const cleanHtml = sanitizePolicyHtml(rawHtml).slice(0, 35000);
+    const result: PolicyPageConfig = {
+      id: def.id,
+      title: def.title,
+      contentHtml: cleanHtml || def.contentHtml,
+    };
+    if (typeof found?.updatedAt === 'string' && found.updatedAt.trim()) {
+      result.updatedAt = found.updatedAt.trim().slice(0, 64);
+    }
+    return result;
+  });
+}
+
 export function readCachedStoreConfig(): StoreConfigDoc | null {
   if (typeof window === 'undefined' || !window.localStorage) return null;
   try {
@@ -82,9 +224,13 @@ export function readCachedStoreConfig(): StoreConfigDoc | null {
     if (!parsed || !parsed.settings || typeof parsed.settings.shopName !== 'string') {
       return null;
     }
+    const categoryTree = normalizeCategoryTree(parsed.categoryTree, parsed.categories);
+    const policies = normalizePolicies(parsed.policies);
     return {
       settings: mergeSettingsWithDefaults(parsed.settings),
-      categories: Array.isArray(parsed.categories) ? parsed.categories : [],
+      categories: deriveEnabledCategoryNames(categoryTree),
+      categoryTree,
+      policies,
       paymentMethods: Array.isArray(parsed.paymentMethods)
         ? parsed.paymentMethods
         : DEFAULT_PAYMENT_METHODS,
@@ -233,10 +379,13 @@ export async function prefetchPublicStoreConfigViaRest(): Promise<
     )}`;
     const res = await fetch(url, { cache: 'no-store' });
     if (res.status === 404) {
+      const defaultTree = cloneDefaultCategoryTree();
       return {
         existsInDb: false,
         settings: DEFAULT_SHOP_SETTINGS,
         categories: DEFAULT_CATEGORIES,
+        categoryTree: defaultTree,
+        policies: cloneDefaultPolicies(),
         paymentMethods: DEFAULT_PAYMENT_METHODS,
         delivery: DEFAULT_DELIVERY_CONFIG,
         ads: DEFAULT_ADS,
@@ -245,10 +394,14 @@ export async function prefetchPublicStoreConfigViaRest(): Promise<
     if (!res.ok) return null;
     const json = (await res.json()) as { fields?: Record<string, FirestoreRestValue> };
     const raw = decodeRestFields(json.fields) as Partial<StoreConfigDoc>;
+    const categoryTree = normalizeCategoryTree(raw.categoryTree, raw.categories);
+    const policies = normalizePolicies(raw.policies);
     return {
       existsInDb: true,
       settings: mergeSettingsWithDefaults(raw.settings),
-      categories: Array.isArray(raw.categories) ? raw.categories : DEFAULT_CATEGORIES,
+      categories: deriveEnabledCategoryNames(categoryTree),
+      categoryTree,
+      policies,
       paymentMethods: Array.isArray(raw.paymentMethods)
         ? raw.paymentMethods
         : DEFAULT_PAYMENT_METHODS,
@@ -305,6 +458,7 @@ export async function prefetchProductsViaRest(): Promise<Product[] | null> {
         id: d.id || docId,
         name: d.name,
         category: d.category || 'অন্যান্য',
+        subcategory: typeof d.subcategory === 'string' && d.subcategory.trim() ? d.subcategory.trim() : undefined,
         price: Number(d.price) || 0,
         oldPrice: typeof d.oldPrice === 'number' ? d.oldPrice : undefined,
         image: coverImage,
@@ -389,6 +543,9 @@ function cleanProductForFirestore(product: Product, sortOrder: number) {
   if (typeof product.oldPrice === 'number' && Number.isFinite(product.oldPrice) && product.oldPrice >= 0) {
     payload.oldPrice = product.oldPrice;
   }
+  if (product.subcategory && product.subcategory.trim()) {
+    payload.subcategory = product.subcategory.trim().slice(0, 100);
+  }
   if (product.label && product.label.trim()) {
     payload.label = product.label.trim().slice(0, 80);
   }
@@ -459,10 +616,13 @@ export function subscribeToPublicStoreConfig(
     doc(db, 'storeConfig', 'main'),
     (snap) => {
       if (!snap.exists()) {
+        const defaultTree = cloneDefaultCategoryTree();
         onUpdate({
           existsInDb: false,
           settings: DEFAULT_SHOP_SETTINGS,
           categories: DEFAULT_CATEGORIES,
+          categoryTree: defaultTree,
+          policies: cloneDefaultPolicies(),
           paymentMethods: DEFAULT_PAYMENT_METHODS,
           delivery: DEFAULT_DELIVERY_CONFIG,
           ads: DEFAULT_ADS,
@@ -470,10 +630,14 @@ export function subscribeToPublicStoreConfig(
         return;
       }
       const raw = snap.data() as Partial<StoreConfigDoc>;
+      const categoryTree = normalizeCategoryTree(raw.categoryTree, raw.categories);
+      const policies = normalizePolicies(raw.policies);
       onUpdate({
         existsInDb: true,
         settings: mergeSettingsWithDefaults(raw.settings),
-        categories: Array.isArray(raw.categories) ? raw.categories : DEFAULT_CATEGORIES,
+        categories: deriveEnabledCategoryNames(categoryTree),
+        categoryTree,
+        policies,
         paymentMethods: Array.isArray(raw.paymentMethods)
           ? raw.paymentMethods
           : DEFAULT_PAYMENT_METHODS,
@@ -512,6 +676,10 @@ export function subscribeToProducts(
           id: d.id || docSnap.id,
           name: d.name,
           category: d.category,
+          subcategory:
+            typeof d.subcategory === 'string' && d.subcategory.trim()
+              ? d.subcategory.trim()
+              : undefined,
           price: d.price,
           oldPrice: d.oldPrice,
           image: coverImage,
@@ -675,10 +843,13 @@ function cleanOrderForFirestore(order: Order, phoneHash: string, preserveServerT
 }
 
 export async function seedInitialStoreToFirestore(adminEmail: string): Promise<void> {
+  const defaultTree = cloneDefaultCategoryTree();
   await saveAllAdminChangesToFirestore(
     {
       settings: DEFAULT_SHOP_SETTINGS,
       categories: DEFAULT_CATEGORIES,
+      categoryTree: defaultTree,
+      policies: cloneDefaultPolicies(),
       products: DEFAULT_PRODUCTS,
       paymentMethods: DEFAULT_PAYMENT_METHODS,
       delivery: DEFAULT_DELIVERY_CONFIG,
@@ -695,6 +866,8 @@ export async function saveAllAdminChangesToFirestore(
   payload: {
     settings: ShopSettings;
     categories: string[];
+    categoryTree: CategoryConfig[];
+    policies?: PolicyPageConfig[];
     products: Product[];
     paymentMethods: PaymentMethodConfig[];
     delivery: DeliveryConfig;
@@ -752,13 +925,19 @@ export async function saveAllAdminChangesToFirestore(
     })
   );
 
+  const cleanCategoryTree = normalizeCategoryTree(payload.categoryTree, payload.categories);
+  const derivedEnabledCategories = deriveEnabledCategoryNames(cleanCategoryTree);
+  const cleanPolicies = normalizePolicies(payload.policies);
+
   const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
 
   // 1. Update storeConfig/main
   ops.push((batch) => {
     batch.set(doc(db, 'storeConfig', 'main'), {
       settings: cleanSettingsForFirestore(safeSettings),
-      categories: payload.categories.slice(0, 60),
+      categories: derivedEnabledCategories.slice(0, 60),
+      categoryTree: cleanCategoryTree,
+      policies: cleanPolicies,
       paymentMethods: payload.paymentMethods.slice(0, 10),
       delivery: payload.delivery,
       ads: safeAds,

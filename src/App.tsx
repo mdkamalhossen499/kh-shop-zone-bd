@@ -11,9 +11,12 @@ import { onAuthStateChanged, signOut, User } from 'firebase/auth';
 import {
   AdSlotConfig,
   CartItem,
+  CategoryConfig,
   DeliveryConfig,
   Order,
   PaymentMethodConfig,
+  PolicyPageConfig,
+  PolicyPageId,
   Product,
   ShopSettings,
   StoreBackupPayload,
@@ -21,9 +24,11 @@ import {
 import {
   DEFAULT_ADS,
   DEFAULT_CATEGORIES,
+  DEFAULT_CATEGORY_TREE,
   DEFAULT_DELIVERY_CONFIG,
   DEFAULT_ORDERS,
   DEFAULT_PAYMENT_METHODS,
+  DEFAULT_POLICIES,
   DEFAULT_PRODUCTS,
   DEFAULT_SHOP_SETTINGS,
 } from './data/defaultStore';
@@ -34,6 +39,11 @@ import {
   testFirestoreConnection,
 } from './firebase';
 import {
+  cloneDefaultCategoryTree,
+  cloneDefaultPolicies,
+  deriveEnabledCategoryNames,
+  normalizeCategoryTree,
+  normalizePolicies,
   prefetchProductsViaRest,
   prefetchPublicStoreConfigViaRest,
   readCachedProducts,
@@ -58,6 +68,9 @@ import { AdminLoginModal } from './components/AdminLoginModal';
 import { AdminPanelModal } from './components/AdminPanelModal';
 import { WelcomePopupModal } from './components/WelcomePopupModal';
 import { PaymentLogo } from './components/PaymentLogos';
+import { PolicySidebarDrawer } from './components/PolicySidebarDrawer';
+import { PolicyPageView } from './components/PolicyPageView';
+import { DraggableSupportButton } from './components/DraggableSupportButton';
 
 const SECRET_ADMIN_HASH = '#kh-admin-2026';
 
@@ -106,6 +119,12 @@ export default function App() {
   const [categories, setCategories] = useState<string[]>(
     () => initialCachedConfig?.categories ?? []
   );
+  const [categoryTree, setCategoryTree] = useState<CategoryConfig[]>(
+    () => initialCachedConfig?.categoryTree ?? []
+  );
+  const [policies, setPolicies] = useState<PolicyPageConfig[]>(
+    () => initialCachedConfig?.policies ?? cloneDefaultPolicies()
+  );
   const [products, setProducts] = useState<Product[]>(
     () => initialCachedProducts ?? []
   );
@@ -137,6 +156,9 @@ export default function App() {
   // Storefront UI State
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('সব');
+  const [selectedSubcategory, setSelectedSubcategory] = useState('সব');
+  const [isMenuDrawerOpen, setIsMenuDrawerOpen] = useState(false);
+  const [activePolicyId, setActivePolicyId] = useState<PolicyPageId | null>(null);
   const [activeProduct, setActiveProduct] = useState<Product | null>(null);
   const [activeProductAction, setActiveProductAction] = useState<'details' | 'order'>('details');
   const [isCartOpen, setIsCartOpen] = useState(false);
@@ -220,12 +242,16 @@ export default function App() {
         if (data.existsInDb) {
           setSettings(data.settings);
           setCategories(data.categories);
+          setCategoryTree(data.categoryTree);
+          setPolicies(data.policies);
           setPaymentMethods(data.paymentMethods);
           setDelivery(data.delivery);
           setAds(data.ads);
           writeCachedStoreConfig({
             settings: data.settings,
             categories: data.categories,
+            categoryTree: data.categoryTree,
+            policies: data.policies,
             paymentMethods: data.paymentMethods,
             delivery: data.delivery,
             ads: data.ads,
@@ -233,6 +259,8 @@ export default function App() {
         } else {
           setSettings(INITIAL_SHELL_SETTINGS);
           setCategories([]);
+          setCategoryTree([]);
+          setPolicies(cloneDefaultPolicies());
           setPaymentMethods(DEFAULT_PAYMENT_METHODS);
           setDelivery(DEFAULT_DELIVERY_CONFIG);
           setAds(INITIAL_SHELL_ADS);
@@ -249,12 +277,16 @@ export default function App() {
         if (data.existsInDb) {
           setSettings(data.settings);
           setCategories(data.categories);
+          setCategoryTree(data.categoryTree);
+          setPolicies(data.policies);
           setPaymentMethods(data.paymentMethods);
           setDelivery(data.delivery);
           setAds(data.ads);
           writeCachedStoreConfig({
             settings: data.settings,
             categories: data.categories,
+            categoryTree: data.categoryTree,
+            policies: data.policies,
             paymentMethods: data.paymentMethods,
             delivery: data.delivery,
             ads: data.ads,
@@ -262,6 +294,8 @@ export default function App() {
         } else {
           setSettings(INITIAL_SHELL_SETTINGS);
           setCategories([]);
+          setCategoryTree([]);
+          setPolicies(cloneDefaultPolicies());
           setPaymentMethods(DEFAULT_PAYMENT_METHODS);
           setDelivery(DEFAULT_DELIVERY_CONFIG);
           setAds(INITIAL_SHELL_ADS);
@@ -368,31 +402,75 @@ export default function App() {
     }
   }, [storeConfigLoaded, settings.shopName]);
 
-  // Categories Filter List (Admin managed categories + any product categories)
+  // Active Main Categories & Subcategories (Strictly hide anything turned Off in Admin)
+  const activeMainCategories = useMemo(
+    () => categoryTree.filter((c) => c.enabled && c.name.trim()),
+    [categoryTree]
+  );
+
   const displayCategories = useMemo(() => {
-    const fromProducts = products.map((p) => p.category).filter(Boolean);
-    const merged = Array.from(new Set([...categories, ...fromProducts]));
-    return ['সব', ...merged];
-  }, [categories, products]);
+    if (activeMainCategories.length > 0 || categoryTree.length > 0) {
+      return ['সব', ...activeMainCategories.map((c) => c.name.trim())];
+    }
+    return ['সব', ...categories.filter(Boolean)];
+  }, [activeMainCategories, categoryTree.length, categories]);
+
+  const activeSubcategories = useMemo(() => {
+    if (selectedCategory === 'সব') return [];
+    const main = activeMainCategories.find((c) => c.name.trim() === selectedCategory);
+    if (!main) return [];
+    return main.subcategories
+      .filter((s) => s.enabled && s.name.trim())
+      .map((s) => s.name.trim());
+  }, [activeMainCategories, selectedCategory]);
 
   useEffect(() => {
     if (selectedCategory !== 'সব' && !displayCategories.includes(selectedCategory)) {
       setSelectedCategory('সব');
+      setSelectedSubcategory('সব');
     }
   }, [displayCategories, selectedCategory]);
 
+  useEffect(() => {
+    if (selectedSubcategory !== 'সব' && !activeSubcategories.includes(selectedSubcategory)) {
+      setSelectedSubcategory('সব');
+    }
+  }, [activeSubcategories, selectedSubcategory]);
+
   const filteredProducts = useMemo(() => {
+    const disabledMainSet = new Set(
+      categoryTree.filter((c) => !c.enabled && c.name.trim()).map((c) => c.name.trim())
+    );
+    const disabledSubKeySet = new Set<string>();
+    categoryTree.forEach((c) => {
+      if (!c.enabled) return;
+      c.subcategories.forEach((s) => {
+        if (!s.enabled && s.name.trim()) {
+          disabledSubKeySet.add(`${c.name.trim()}|||${s.name.trim()}`);
+        }
+      });
+    });
+
     const q = searchQuery.trim().toLowerCase();
     return products.filter((p) => {
+      if (disabledMainSet.has(p.category)) return false;
+      if (p.subcategory && disabledSubKeySet.has(`${p.category}|||${p.subcategory}`)) {
+        return false;
+      }
       const catMatch = selectedCategory === 'সব' || p.category === selectedCategory;
+      const subMatch =
+        selectedCategory === 'সব' ||
+        selectedSubcategory === 'সব' ||
+        (p.subcategory || '') === selectedSubcategory;
       const queryMatch =
         !q ||
         p.name.toLowerCase().includes(q) ||
         p.category.toLowerCase().includes(q) ||
+        (p.subcategory || '').toLowerCase().includes(q) ||
         p.description.toLowerCase().includes(q);
-      return catMatch && queryMatch;
+      return catMatch && subMatch && queryMatch;
     });
-  }, [products, selectedCategory, searchQuery]);
+  }, [products, categoryTree, selectedCategory, selectedSubcategory, searchQuery]);
 
   // Variant & Size-aware Cart Actions
   const appendEntriesToCart = (product: Product, entries: VariantOrderEntry[]) => {
@@ -666,6 +744,8 @@ export default function App() {
   const handleSaveAllAdminChanges = async (payload: {
     settings: ShopSettings;
     categories: string[];
+    categoryTree: CategoryConfig[];
+    policies: PolicyPageConfig[];
     products: Product[];
     paymentMethods: PaymentMethodConfig[];
     delivery: DeliveryConfig;
@@ -696,11 +776,15 @@ export default function App() {
         ...(payload.settings.support || {}),
       },
     };
+    const nextTree = normalizeCategoryTree(payload.categoryTree, payload.categories);
+    const nextPolicies = normalizePolicies(payload.policies);
     const existingProductIds = storeExistsInDb ? products.map((p) => p.id) : [];
     await saveAllAdminChangesToFirestore(
       {
         settings: mergedSettings,
-        categories: payload.categories || categories,
+        categories: deriveEnabledCategoryNames(nextTree),
+        categoryTree: nextTree,
+        policies: nextPolicies,
         products: payload.products,
         paymentMethods: payload.paymentMethods || paymentMethods,
         delivery: payload.delivery
@@ -718,10 +802,14 @@ export default function App() {
   const handleResetDemo = async (): Promise<StoreBackupPayload> => {
     const email = adminUser?.email || '';
     const existingProductIds = storeExistsInDb ? products.map((p) => p.id) : [];
+    const defaultTree = cloneDefaultCategoryTree();
+    const defaultPolicies = cloneDefaultPolicies();
     await saveAllAdminChangesToFirestore(
       {
         settings: DEFAULT_SHOP_SETTINGS,
         categories: DEFAULT_CATEGORIES,
+        categoryTree: defaultTree,
+        policies: defaultPolicies,
         products: DEFAULT_PRODUCTS,
         paymentMethods: DEFAULT_PAYMENT_METHODS,
         delivery: DEFAULT_DELIVERY_CONFIG,
@@ -733,10 +821,12 @@ export default function App() {
       email
     );
     return {
-      version: 4,
+      version: 6,
       exportedAt: new Date().toISOString(),
       settings: DEFAULT_SHOP_SETTINGS,
       categories: DEFAULT_CATEGORIES,
+      categoryTree: DEFAULT_CATEGORY_TREE,
+      policies: DEFAULT_POLICIES,
       products: DEFAULT_PRODUCTS,
       paymentMethods: DEFAULT_PAYMENT_METHODS,
       delivery: DEFAULT_DELIVERY_CONFIG,
@@ -744,6 +834,21 @@ export default function App() {
       orders: DEFAULT_ORDERS,
     };
   };
+
+  const handleSelectPolicy = (id: PolicyPageId) => {
+    setActivePolicyId(id);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleGoHome = () => {
+    setActivePolicyId(null);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const activePolicy = useMemo(
+    () => (activePolicyId ? policies.find((p) => p.id === activePolicyId) || policies[0] : null),
+    [activePolicyId, policies]
+  );
 
   const cartCount = cart.reduce((sum, item) => sum + item.quantity, 0);
   const firstHalfProducts = filteredProducts.slice(0, 4);
@@ -762,53 +867,69 @@ export default function App() {
         settings={settings}
         isStoreLoaded={storeConfigLoaded}
         searchQuery={searchQuery}
-        onSearchChange={setSearchQuery}
+        onSearchChange={(val) => {
+          setSearchQuery(val);
+          if (activePolicyId && val.trim()) {
+            setActivePolicyId(null);
+          }
+        }}
         cartCount={cartCount}
         onOpenCart={() => setIsCartOpen(true)}
+        onOpenMenu={() => setIsMenuDrawerOpen(true)}
+        onGoHome={handleGoHome}
         onOpenAdmin={handleOpenAdmin}
         isAdminUnlocked={isAdminUnlocked}
         isDark={isDark}
         onToggleTheme={() => setIsDark((d) => !d)}
       />
 
-      {/* Mobile Search Bar */}
-      <div className="md:hidden px-3 pt-3">
-        <div className="relative">
-          <Search
-            className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
-            aria-hidden="true"
-          />
-          <input
-            type="search"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="পণ্য খুঁজুন..."
-            aria-label="পণ্য খুঁজুন"
-            className="w-full h-10 pl-10 pr-9 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:border-teal-700"
-          />
-          {searchQuery && (
-            <button
-              type="button"
-              onClick={() => setSearchQuery('')}
-              aria-label="সার্চ মুছুন"
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* Hero / Shop Banner */}
-      {!storeConfigLoaded ? (
-        <section className="max-w-7xl w-full mx-auto px-3 sm:px-6 pt-4 sm:pt-6">
-          <div className="w-full h-[200px] sm:h-[260px] rounded-2xl bg-slate-200/80 dark:bg-slate-800/80 animate-pulse" />
-        </section>
+      {activePolicy ? (
+        <PolicyPageView
+          policy={activePolicy}
+          allPolicies={policies}
+          onSelectPolicy={handleSelectPolicy}
+          onGoHome={handleGoHome}
+        />
       ) : (
-        <HeroBanner settings={settings} />
-      )}
+        <>
+          {/* Mobile Search Bar */}
+          <div className="md:hidden px-3 pt-3">
+            <div className="relative">
+              <Search
+                className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="পণ্য খুঁজুন..."
+                aria-label="পণ্য খুঁজুন"
+                className="w-full h-10 pl-10 pr-9 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:border-teal-700"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="সার্চ মুছুন"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          </div>
 
-      {/* Main Catalog Section */}
+          {/* Hero / Shop Banner */}
+          {!storeConfigLoaded ? (
+            <section className="max-w-7xl w-full mx-auto px-3 sm:px-6 pt-4 sm:pt-6">
+              <div className="w-full h-[200px] sm:h-[260px] rounded-2xl bg-slate-200/80 dark:bg-slate-800/80 animate-pulse" />
+            </section>
+          ) : (
+            <HeroBanner settings={settings} />
+          )}
+
+          {/* Main Catalog Section */}
       <main id="products" className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-6 sm:py-8">
         {!storeConfigLoaded ? (
           <div className="space-y-5" aria-hidden="true">
@@ -873,7 +994,10 @@ export default function App() {
                       type="button"
                       role="tab"
                       aria-selected={active}
-                      onClick={() => setSelectedCategory(cat)}
+                      onClick={() => {
+                        setSelectedCategory(cat);
+                        setSelectedSubcategory('সব');
+                      }}
                       className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                         active
                           ? 'bg-slate-900 dark:bg-teal-600 text-white'
@@ -886,6 +1010,34 @@ export default function App() {
                 })}
               </div>
             </div>
+
+            {selectedCategory !== 'সব' && activeSubcategories.length > 0 && (
+              <div
+                className="flex items-center gap-1.5 overflow-x-auto pb-1 mb-5 -mt-1.5"
+                role="tablist"
+                aria-label={`${selectedCategory} সাব-ক্যাটাগরি`}
+              >
+                {['সব', ...activeSubcategories].map((sub) => {
+                  const active = selectedSubcategory === sub;
+                  return (
+                    <button
+                      key={sub}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setSelectedSubcategory(sub)}
+                      className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                        active
+                          ? 'bg-teal-700 dark:bg-teal-600 text-white'
+                          : 'bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {sub === 'সব' ? `সব (${selectedCategory})` : sub}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             {!productsLoaded ? (
               <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-5" aria-hidden="true">
@@ -928,6 +1080,7 @@ export default function App() {
                   onClick={() => {
                     setSearchQuery('');
                     setSelectedCategory('সব');
+                    setSelectedSubcategory('সব');
                   }}
                   className="px-4 py-2 rounded-xl bg-teal-700 text-white text-xs font-semibold cursor-pointer"
                 >
@@ -977,6 +1130,8 @@ export default function App() {
           </>
         )}
       </main>
+        </>
+      )}
 
       {/* Footer */}
       <footer className="bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 mt-auto transition-colors">
@@ -1033,19 +1188,24 @@ export default function App() {
         </div>
       </footer>
 
-      {/* Floating 24/7 Support Action Button */}
+      {/* Draggable Floating 24/7 Support Action Button */}
       {settings.support?.enabled && (
-        <a
-          href={supportUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          aria-label={settings.support.label || '২৪/৭ সাপোর্ট'}
-          className="fixed bottom-4 right-4 z-30 min-h-[44px] px-4 py-2.5 rounded-full bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white text-xs sm:text-sm font-bold shadow-lg flex items-center gap-2 transition-transform hover:scale-[1.03]"
-        >
-          <Headphones className="w-4 h-4 shrink-0" />
-          <span>{settings.support.label || '২৪/৭ সাপোর্ট'}</span>
-        </a>
+        <DraggableSupportButton
+          url={supportUrl}
+          label={settings.support.label || '২৪/৭ সাপোর্ট'}
+        />
       )}
+
+      {/* Policy Sidebar Drawer (triggered by header ☰ menu button) */}
+      <PolicySidebarDrawer
+        isOpen={isMenuDrawerOpen}
+        settings={settings}
+        policies={policies}
+        activePolicyId={activePolicyId}
+        onSelectPolicy={handleSelectPolicy}
+        onGoHome={handleGoHome}
+        onClose={() => setIsMenuDrawerOpen(false)}
+      />
 
       {/* Welcome Popup for New Visitors */}
       <WelcomePopupModal
@@ -1112,6 +1272,8 @@ export default function App() {
           adminEmail={adminUser?.email || ''}
           settings={settings}
           categories={categories}
+          categoryTree={categoryTree}
+          policies={policies}
           products={products}
           paymentMethods={paymentMethods}
           delivery={delivery}

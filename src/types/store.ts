@@ -12,6 +12,19 @@ export type DeliveryZone = 'inside_dhaka' | 'outside_dhaka';
 
 export type CheckoutPaymentMode = 'full_online' | 'advance_delivery' | 'cod';
 
+export interface SubcategoryConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+}
+
+export interface CategoryConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+  subcategories: SubcategoryConfig[];
+}
+
 export interface ProductVariant {
   id: string;
   label: string;
@@ -22,6 +35,7 @@ export interface Product {
   id: string;
   name: string;
   category: string;
+  subcategory?: string;
   price: number;
   oldPrice?: number;
   image: string;
@@ -145,6 +159,20 @@ export interface Order {
   }>;
 }
 
+export type PolicyPageId =
+  | 'privacy'
+  | 'terms'
+  | 'refund'
+  | 'shipping'
+  | 'payment';
+
+export interface PolicyPageConfig {
+  id: PolicyPageId;
+  title: string;
+  contentHtml: string;
+  updatedAt?: string;
+}
+
 export interface SecurityState {
   pinHash: string;
   failedAttempts: number;
@@ -156,6 +184,8 @@ export interface StoreBackupPayload {
   exportedAt: string;
   settings: ShopSettings;
   categories?: string[];
+  categoryTree?: CategoryConfig[];
+  policies?: PolicyPageConfig[];
   products: Product[];
   paymentMethods: PaymentMethodConfig[];
   delivery: DeliveryConfig;

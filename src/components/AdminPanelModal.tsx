@@ -32,13 +32,20 @@ import {
   Database,
   Palette,
   Star,
+  ChevronDown,
+  ChevronRight,
+  FolderTree,
+  FileText,
 } from 'lucide-react';
 import {
   AdSlotConfig,
+  CategoryConfig,
   DeliveryConfig,
   Order,
   OrderStatus,
   PaymentMethodConfig,
+  PolicyPageConfig,
+  PolicyPageId,
   Product,
   ProductVariant,
   ShopSettings,
@@ -53,15 +60,25 @@ import {
   isDataUrlTruncated,
 } from '../utils/crypto';
 import { AUTHORIZED_ADMIN_EMAILS } from '../firebase';
+import {
+  cloneDefaultCategoryTree,
+  cloneDefaultPolicies,
+  deriveEnabledCategoryNames,
+  normalizeCategoryTree,
+  normalizePolicies,
+} from '../services/firestoreStore';
 import { PaymentLogo } from './PaymentLogos';
 import { SafeProductImage } from './SafeProductImage';
+import { RichTextEditor } from './RichTextEditor';
 
-type AdminTab = 'general' | 'ads' | 'products' | 'payments' | 'orders' | 'security';
+type AdminTab = 'general' | 'ads' | 'products' | 'policies' | 'payments' | 'orders' | 'security';
 
 interface AdminPanelModalProps {
   adminEmail: string;
   settings: ShopSettings;
   categories: string[];
+  categoryTree: CategoryConfig[];
+  policies: PolicyPageConfig[];
   products: Product[];
   paymentMethods: PaymentMethodConfig[];
   delivery: DeliveryConfig;
@@ -70,6 +87,8 @@ interface AdminPanelModalProps {
   onSaveAllChanges: (payload: {
     settings: ShopSettings;
     categories: string[];
+    categoryTree: CategoryConfig[];
+    policies: PolicyPageConfig[];
     products: Product[];
     paymentMethods: PaymentMethodConfig[];
     delivery: DeliveryConfig;
@@ -88,6 +107,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   adminEmail,
   settings,
   categories,
+  categoryTree,
+  policies,
   products,
   paymentMethods,
   delivery,
@@ -103,7 +124,14 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
 }) => {
   // Isolated draft state — prevents parent re-renders & input resets while typing
   const [draftSettings, setDraftSettings] = useState<ShopSettings>(() => settings);
-  const [draftCategories, setDraftCategories] = useState<string[]>(() => categories);
+  const [draftCategoryTree, setDraftCategoryTree] = useState<CategoryConfig[]>(() =>
+    categoryTree.length > 0 ? categoryTree : cloneDefaultCategoryTree()
+  );
+  const [draftPolicies, setDraftPolicies] = useState<PolicyPageConfig[]>(() =>
+    normalizePolicies(policies)
+  );
+  const [activePolicyEditId, setActivePolicyEditId] = useState<PolicyPageId>('privacy');
+  const [policyResetCounter, setPolicyResetCounter] = useState(0);
   const [draftProducts, setDraftProducts] = useState<Product[]>(() => products);
   const [draftPayments, setDraftPayments] = useState<PaymentMethodConfig[]>(() => paymentMethods);
   const [draftDelivery, setDraftDelivery] = useState<DeliveryConfig>(() => delivery);
@@ -127,16 +155,23 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     });
   }, [orders]);
 
-  // Category Management Box State
+  // Category & Subcategory Management Box State
   const [newCategoryName, setNewCategoryName] = useState('');
-  const [editingCategoryIndex, setEditingCategoryIndex] = useState<number | null>(null);
-  const [editingCategoryText, setEditingCategoryText] = useState('');
+  const [expandedCategoryId, setExpandedCategoryId] = useState<string | null>(
+    () => (categoryTree[0]?.id || cloneDefaultCategoryTree()[0]?.id || null)
+  );
+  const [editingCatId, setEditingCatId] = useState<string | null>(null);
+  const [editingCatText, setEditingCatText] = useState('');
+  const [newSubcategoryByCat, setNewSubcategoryByCat] = useState<Record<string, string>>({});
+  const [editingSubKey, setEditingSubKey] = useState<string | null>(null);
+  const [editingSubText, setEditingSubText] = useState('');
 
   // Product Form State
   const [editingProductId, setEditingProductId] = useState<string | null>(null);
   const [productForm, setProductForm] = useState<Omit<Product, 'id'>>({
     name: '',
-    category: categories[0] || 'ইলেকট্রনিক্স',
+    category: categories[0] || '',
+    subcategory: '',
     price: 0,
     oldPrice: undefined,
     image: '',
@@ -165,8 +200,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     markDirty();
   };
 
-  const updateCategories = (next: string[]) => {
-    setDraftCategories(next);
+  const updateCategoryTree = (nextTree: CategoryConfig[]) => {
+    setDraftCategoryTree(nextTree);
     markDirty();
   };
 
@@ -195,13 +230,20 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     markDirty();
   };
 
+  const updatePolicies = (next: PolicyPageConfig[]) => {
+    setDraftPolicies(next);
+    markDirty();
+  };
+
   const handleSaveAll = async (): Promise<boolean> => {
     if (isSaving) return false;
     setIsSaving(true);
     try {
       await onSaveAllChanges({
         settings: draftSettings,
-        categories: draftCategories,
+        categories: deriveEnabledCategoryNames(draftCategoryTree),
+        categoryTree: draftCategoryTree,
+        policies: draftPolicies,
         products: draftProducts,
         paymentMethods: draftPayments,
         delivery: draftDelivery,
@@ -258,29 +300,50 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     }
   };
 
-  // Category CRUD Handlers
+  // Category & Subcategory CRUD + Toggle Handlers
   const handleAddCategory = () => {
     const trimmed = newCategoryName.trim();
     if (!trimmed) return;
-    if (draftCategories.includes(trimmed)) {
-      onNotify('এই ক্যাটাগরি ইতিমধ্যে তালিকায় আছে');
+    if (draftCategoryTree.some((c) => c.name === trimmed)) {
+      onNotify('এই মূল ক্যাটাগরি ইতিমধ্যে তালিকায় আছে');
       return;
     }
-    updateCategories([...draftCategories, trimmed]);
+    const newCat: CategoryConfig = {
+      id: `cat-${Date.now()}`,
+      name: trimmed,
+      enabled: true,
+      subcategories: [],
+    };
+    updateCategoryTree([...draftCategoryTree, newCat]);
     setNewCategoryName('');
-    onNotify(`"${trimmed}" ক্যাটাগরি যোগ করা হয়েছে — সেভ করুন`);
+    setExpandedCategoryId(newCat.id);
+    onNotify(`"${trimmed}" মূল ক্যাটাগরি যোগ করা হয়েছে — সেভ করুন`);
   };
 
-  const handleSaveEditCategory = (idx: number) => {
-    const oldName = draftCategories[idx];
-    const nextName = editingCategoryText.trim();
+  const handleToggleMainCategory = (catId: string) => {
+    updateCategoryTree(
+      draftCategoryTree.map((c) =>
+        c.id === catId ? { ...c, enabled: !c.enabled } : c
+      )
+    );
+  };
+
+  const handleSaveEditCategory = (catId: string) => {
+    const target = draftCategoryTree.find((c) => c.id === catId);
+    if (!target) return;
+    const oldName = target.name;
+    const nextName = editingCatText.trim();
     if (!nextName) return;
-    if (nextName !== oldName && draftCategories.includes(nextName)) {
-      onNotify('এই নামে আরেকটি ক্যাটাগরি ইতিমধ্যে আছে');
+    if (
+      nextName !== oldName &&
+      draftCategoryTree.some((c) => c.name === nextName && c.id !== catId)
+    ) {
+      onNotify('এই নামে আরেকটি মূল ক্যাটাগরি ইতিমধ্যে আছে');
       return;
     }
-    const nextCats = draftCategories.map((c, i) => (i === idx ? nextName : c));
-    updateCategories(nextCats);
+    updateCategoryTree(
+      draftCategoryTree.map((c) => (c.id === catId ? { ...c, name: nextName } : c))
+    );
     if (oldName !== nextName) {
       updateProducts(
         draftProducts.map((p) => (p.category === oldName ? { ...p, category: nextName } : p))
@@ -289,27 +352,157 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
         setProductForm((prev) => ({ ...prev, category: nextName }));
       }
     }
-    setEditingCategoryIndex(null);
-    setEditingCategoryText('');
-    onNotify('ক্যাটাগরি আপডেট হয়েছে — লাইভ করতে "পরিবর্তন সেভ করুন" চাপুন');
+    setEditingCatId(null);
+    setEditingCatText('');
+    onNotify('মূল ক্যাটাগরি আপডেট হয়েছে — লাইভ করতে "পরিবর্তন সেভ করুন" চাপুন');
   };
 
-  const handleDeleteCategory = (idx: number) => {
-    const target = draftCategories[idx];
-    updateCategories(draftCategories.filter((_, i) => i !== idx));
-    if (editingCategoryIndex === idx) {
-      setEditingCategoryIndex(null);
-      setEditingCategoryText('');
+  const handleDeleteCategory = (catId: string) => {
+    const target = draftCategoryTree.find((c) => c.id === catId);
+    updateCategoryTree(draftCategoryTree.filter((c) => c.id !== catId));
+    if (editingCatId === catId) {
+      setEditingCatId(null);
+      setEditingCatText('');
     }
-    onNotify(`"${target}" ক্যাটাগরি ডিলিট করা হয়েছে`);
+    if (expandedCategoryId === catId) {
+      setExpandedCategoryId(null);
+    }
+    if (target) {
+      onNotify(`"${target.name}" ক্যাটাগরি ডিলিট করা হয়েছে`);
+    }
+  };
+
+  const handleAddSubcategory = (catId: string) => {
+    const raw = (newSubcategoryByCat[catId] || '').trim();
+    if (!raw) return;
+    const parent = draftCategoryTree.find((c) => c.id === catId);
+    if (!parent) return;
+    if (parent.subcategories.some((s) => s.name === raw)) {
+      onNotify('এই সাব-ক্যাটাগরি ইতিমধ্যে এই ক্যাটাগরিতে আছে');
+      return;
+    }
+    const newSub = {
+      id: `${catId}-sub-${Date.now()}`,
+      name: raw,
+      enabled: true,
+    };
+    updateCategoryTree(
+      draftCategoryTree.map((c) =>
+        c.id === catId
+          ? { ...c, subcategories: [...c.subcategories, newSub] }
+          : c
+      )
+    );
+    setNewSubcategoryByCat((prev) => ({ ...prev, [catId]: '' }));
+    onNotify(`"${raw}" সাব-ক্যাটাগরি যোগ করা হয়েছে — সেভ করুন`);
+  };
+
+  const handleToggleSubcategory = (catId: string, subId: string) => {
+    updateCategoryTree(
+      draftCategoryTree.map((c) =>
+        c.id === catId
+          ? {
+              ...c,
+              subcategories: c.subcategories.map((s) =>
+                s.id === subId ? { ...s, enabled: !s.enabled } : s
+              ),
+            }
+          : c
+      )
+    );
+  };
+
+  const handleSaveEditSubcategory = (catId: string, subId: string) => {
+    const parent = draftCategoryTree.find((c) => c.id === catId);
+    const sub = parent?.subcategories.find((s) => s.id === subId);
+    if (!parent || !sub) return;
+    const oldSubName = sub.name;
+    const nextSubName = editingSubText.trim();
+    if (!nextSubName) return;
+    if (
+      nextSubName !== oldSubName &&
+      parent.subcategories.some((s) => s.name === nextSubName && s.id !== subId)
+    ) {
+      onNotify('এই নামে আরেকটি সাব-ক্যাটাগরি ইতিমধ্যে আছে');
+      return;
+    }
+    updateCategoryTree(
+      draftCategoryTree.map((c) =>
+        c.id === catId
+          ? {
+              ...c,
+              subcategories: c.subcategories.map((s) =>
+                s.id === subId ? { ...s, name: nextSubName } : s
+              ),
+            }
+          : c
+      )
+    );
+    if (oldSubName !== nextSubName) {
+      updateProducts(
+        draftProducts.map((p) =>
+          p.category === parent.name && p.subcategory === oldSubName
+            ? { ...p, subcategory: nextSubName }
+            : p
+        )
+      );
+      if (productForm.category === parent.name && productForm.subcategory === oldSubName) {
+        setProductForm((prev) => ({ ...prev, subcategory: nextSubName }));
+      }
+    }
+    setEditingSubKey(null);
+    setEditingSubText('');
+    onNotify('সাব-ক্যাটাগরি আপডেট হয়েছে — লাইভ করতে "পরিবর্তন সেভ করুন" চাপুন');
+  };
+
+  const handleDeleteSubcategory = (catId: string, subId: string) => {
+    const parent = draftCategoryTree.find((c) => c.id === catId);
+    const sub = parent?.subcategories.find((s) => s.id === subId);
+    updateCategoryTree(
+      draftCategoryTree.map((c) =>
+        c.id === catId
+          ? {
+              ...c,
+              subcategories: c.subcategories.filter((s) => s.id !== subId),
+            }
+          : c
+      )
+    );
+    if (editingSubKey === `${catId}::${subId}`) {
+      setEditingSubKey(null);
+      setEditingSubText('');
+    }
+    if (sub) {
+      onNotify(`"${sub.name}" সাব-ক্যাটাগরি ডিলিট করা হয়েছে`);
+    }
+  };
+
+  const handleLoadDefaultEightCategories = () => {
+    const freshDefaults = cloneDefaultCategoryTree();
+    updateCategoryTree(freshDefaults);
+    setExpandedCategoryId(freshDefaults[0]?.id || null);
+    onNotify('৮টি ডিফল্ট মূল ক্যাটাগরি ও সাব-ক্যাটাগরি লোড হয়েছে — সেভ করুন');
   };
 
   // Product handlers
+  const activeMainCategories = useMemo(
+    () => draftCategoryTree.filter((c) => c.enabled),
+    [draftCategoryTree]
+  );
+
+  const activeSubcategoriesForForm = useMemo(() => {
+    const cat = activeMainCategories.find((c) => c.name === productForm.category);
+    return cat ? cat.subcategories.filter((s) => s.enabled) : [];
+  }, [activeMainCategories, productForm.category]);
+
   const handleStartAddProduct = () => {
     setEditingProductId(null);
+    const firstCat = activeMainCategories[0];
+    const firstSub = firstCat?.subcategories.find((s) => s.enabled);
     setProductForm({
       name: '',
-      category: draftCategories[0] || 'ইলেকট্রনিক্স',
+      category: firstCat?.name || '',
+      subcategory: firstSub?.name || '',
       price: 0,
       oldPrice: undefined,
       image: '',
@@ -332,9 +525,14 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
         : p.image
         ? [{ id: `var-${Date.now()}-1`, label: '', image: p.image }]
         : [{ id: `var-${Date.now()}-1`, label: '', image: '' }];
+    const matchedActiveCat = activeMainCategories.find((c) => c.name === p.category);
+    const matchedActiveSub = matchedActiveCat?.subcategories.find(
+      (s) => s.enabled && s.name === p.subcategory
+    );
     setProductForm({
       name: p.name,
-      category: p.category,
+      category: matchedActiveCat ? matchedActiveCat.name : p.category,
+      subcategory: matchedActiveSub ? matchedActiveSub.name : p.subcategory || '',
       price: p.price,
       oldPrice: p.oldPrice,
       image: p.image || existingVariants[0]?.image || '',
@@ -474,9 +672,9 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       onNotify('পণ্যের নাম ও সঠিক বর্তমান দাম লিখুন');
       return;
     }
-
-    if (productForm.category && !draftCategories.includes(productForm.category)) {
-      updateCategories([...draftCategories, productForm.category]);
+    if (!productForm.category.trim()) {
+      onNotify('অনুগ্রহ করে একটি চালু মূল ক্যাটাগরি নির্বাচন করুন');
+      return;
     }
 
     const cleanVariants = (productForm.variants || [])
@@ -491,6 +689,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     const coverImage = cleanVariants[0]?.image || productForm.image.trim();
     const preparedProduct: Omit<Product, 'id'> = {
       ...productForm,
+      category: productForm.category.trim(),
+      subcategory: productForm.subcategory?.trim() || undefined,
       image: coverImage,
       variants: cleanVariants,
     };
@@ -551,10 +751,12 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   // Backup Export / Import
   const handleExportJson = () => {
     const payload: StoreBackupPayload = {
-      version: 3,
+      version: 6,
       exportedAt: new Date().toISOString(),
       settings: draftSettings,
-      categories: draftCategories,
+      categories: deriveEnabledCategoryNames(draftCategoryTree),
+      categoryTree: draftCategoryTree,
+      policies: draftPolicies,
       products: draftProducts,
       paymentMethods: draftPayments,
       delivery: draftDelivery,
@@ -587,7 +789,9 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
         setIsSaving(true);
         await onImportBackup(parsed);
         setDraftSettings(parsed.settings);
-        if (parsed.categories) setDraftCategories(parsed.categories);
+        setDraftCategoryTree(normalizeCategoryTree(parsed.categoryTree, parsed.categories));
+        setDraftPolicies(normalizePolicies(parsed.policies));
+        setPolicyResetCounter((c) => c + 1);
         setDraftProducts(parsed.products);
         if (parsed.paymentMethods) setDraftPayments(parsed.paymentMethods);
         if (parsed.delivery) setDraftDelivery(parsed.delivery);
@@ -609,6 +813,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     { id: 'general', label: 'জেনারেল ও ব্র্যান্ডিং', icon: <Store className="w-4 h-4" /> },
     { id: 'ads', label: 'হেডার ও বিজ্ঞাপন', icon: <Megaphone className="w-4 h-4" /> },
     { id: 'products', label: 'প্রোডাক্ট ও ক্যাটাগরি', icon: <Package className="w-4 h-4" /> },
+    { id: 'policies', label: 'পলিসি পেজসমূহ', icon: <FileText className="w-4 h-4" /> },
     { id: 'payments', label: 'ডেলিভারি ও পেমেন্ট', icon: <CreditCard className="w-4 h-4" /> },
     { id: 'orders', label: 'অর্ডার ও ব্যাকআপ', icon: <ClipboardList className="w-4 h-4" /> },
     { id: 'security', label: 'সিকিউরিটি', icon: <Shield className="w-4 h-4" /> },
@@ -628,10 +833,6 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       o.id.toLowerCase().includes(phoneCheckQuery.trim().toLowerCase());
     return statusOk && phoneOk;
   });
-
-  const productCategoryOptions = Array.from(
-    new Set([...draftCategories, productForm.category].filter(Boolean))
-  );
 
   return (
     <div
@@ -1347,18 +1548,28 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
           {/* TAB 3: CATEGORY BOX + PRODUCTS MANAGER */}
           {activeTab === 'products' && (
             <div className="space-y-6">
-              {/* Dedicated Category Management Box */}
+              {/* Dedicated Hierarchical Category & Subcategory Management Box */}
               <div className="bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Tags className="w-4 h-4 text-teal-700 dark:text-teal-400" />
-                    <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">
-                      ক্যাটাগরি ম্যানেজমেন্ট বক্স ({draftCategories.length}টি)
-                    </h3>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <FolderTree className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                      <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">
+                        ক্যাটাগরি ও সাব-ক্যাটাগরি ম্যানেজার ({activeMainCategories.length}/{draftCategoryTree.length}টি চালু)
+                      </h3>
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      প্রতিটি মূল ক্যাটাগরি ও সাব-ক্যাটাগরি নাম পরিবর্তন, নতুন যোগ, ডিলিট এবং On/Off করা যাবে। যেগুলো Off থাকবে সেগুলো হোমপেজ ও প্রোডাক্ট ফর্মে দেখাবে না।
+                    </p>
                   </div>
-                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                    সেভ করলে হোমপেজের ফিল্টার ও প্রোডাক্ট ড্রপডাউনে সাথে সাথে আপডেট হবে
-                  </span>
+                  <button
+                    type="button"
+                    onClick={handleLoadDefaultEightCategories}
+                    className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>৮টি ডিফল্ট ক্যাটাগরি লোড</span>
+                  </button>
                 </div>
 
                 <div className="flex flex-col sm:flex-row gap-2 max-w-md">
@@ -1366,7 +1577,13 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                     type="text"
                     value={newCategoryName}
                     onChange={(e) => setNewCategoryName(e.target.value)}
-                    placeholder="নতুন ক্যাটাগরির নাম লিখুন..."
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddCategory();
+                      }
+                    }}
+                    placeholder="নতুন মূল ক্যাটাগরির নাম লিখুন..."
                     className="flex-1 h-10 px-3 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none"
                   />
                   <button
@@ -1375,68 +1592,289 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                     className="h-10 px-4 rounded-xl bg-slate-900 dark:bg-teal-600 hover:bg-slate-800 dark:hover:bg-teal-500 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
                   >
                     <Plus className="w-4 h-4" />
-                    <span>ক্যাটাগরি যোগ</span>
+                    <span>মূল ক্যাটাগরি যোগ</span>
                   </button>
                 </div>
 
-                <div className="flex flex-wrap gap-2">
-                  {draftCategories.map((cat, idx) => (
-                    <div
-                      key={`${cat}-${idx}`}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-200"
-                    >
-                      {editingCategoryIndex === idx ? (
-                        <>
-                          <input
-                            type="text"
-                            value={editingCategoryText}
-                            onChange={(e) => setEditingCategoryText(e.target.value)}
-                            className="h-6 w-28 px-2 rounded border border-teal-600 bg-white dark:bg-slate-900 text-slate-900 dark:text-white text-xs focus:outline-none"
-                            autoFocus
-                          />
-                          <button
-                            type="button"
-                            onClick={() => handleSaveEditCategory(idx)}
-                            aria-label="সেভ"
-                            className="p-1 text-emerald-600 hover:text-emerald-700 cursor-pointer"
-                          >
-                            <Check className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setEditingCategoryIndex(null)}
-                            aria-label="বাতিল"
-                            className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                        </>
-                      ) : (
-                        <>
-                          <span>{cat}</span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingCategoryIndex(idx);
-                              setEditingCategoryText(cat);
-                            }}
-                            aria-label={`${cat} এডিট`}
-                            className="p-0.5 text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
-                          >
-                            <Pencil className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteCategory(idx)}
-                            aria-label={`${cat} ডিলিট`}
-                            className="p-0.5 text-rose-500 hover:text-rose-700 cursor-pointer"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  ))}
+                <div className="space-y-2.5">
+                  {draftCategoryTree.map((cat, idx) => {
+                    const isExpanded = expandedCategoryId === cat.id;
+                    const activeSubCount = cat.subcategories.filter((s) => s.enabled).length;
+                    const isEditingThisCat = editingCatId === cat.id;
+
+                    return (
+                      <div
+                        key={cat.id}
+                        className={`rounded-xl border transition-colors ${
+                          cat.enabled
+                            ? 'border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40'
+                            : 'border-slate-200/80 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-900/60 opacity-85'
+                        }`}
+                      >
+                        <div className="p-3 sm:px-4 flex flex-wrap items-center justify-between gap-2.5">
+                          <div className="flex items-center gap-2 min-w-0 flex-1">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedCategoryId(isExpanded ? null : cat.id)
+                              }
+                              aria-expanded={isExpanded}
+                              aria-label={`${cat.name} সাব-ক্যাটাগরি ${isExpanded ? 'লুকান' : 'দেখুন'}`}
+                              className="w-8 h-8 rounded-lg flex items-center justify-center bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white cursor-pointer shrink-0"
+                            >
+                              {isExpanded ? (
+                                <ChevronDown className="w-4 h-4" />
+                              ) : (
+                                <ChevronRight className="w-4 h-4" />
+                              )}
+                            </button>
+
+                            {isEditingThisCat ? (
+                              <div className="flex items-center gap-1.5 flex-1 max-w-xs">
+                                <input
+                                  type="text"
+                                  value={editingCatText}
+                                  onChange={(e) => setEditingCatText(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      handleSaveEditCategory(cat.id);
+                                    }
+                                  }}
+                                  className="h-8 flex-1 px-2.5 rounded-lg border border-teal-600 bg-white dark:bg-slate-900 text-slate-900 dark:text-white text-xs font-semibold focus:outline-none"
+                                  autoFocus
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => handleSaveEditCategory(cat.id)}
+                                  aria-label="সেভ"
+                                  className="p-1.5 rounded-lg text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950 cursor-pointer"
+                                >
+                                  <Check className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingCatId(null)}
+                                  aria-label="বাতিল"
+                                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 cursor-pointer"
+                                >
+                                  <X className="w-4 h-4" />
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedCategoryId(isExpanded ? null : cat.id)
+                                }
+                                className="min-w-0 text-left cursor-pointer"
+                              >
+                                <p className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
+                                  {idx + 1}. {cat.name}
+                                </p>
+                                <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                  সাব-ক্যাটাগরি: {activeSubCount}/{cat.subcategories.length}টি চালু
+                                </p>
+                              </button>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={cat.enabled}
+                              onClick={() => handleToggleMainCategory(cat.id)}
+                              className={`h-8 px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-2 border cursor-pointer transition-colors ${
+                                cat.enabled
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
+                                  : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                              }`}
+                            >
+                              <span
+                                className={`w-7 h-4 rounded-full relative transition-colors ${
+                                  cat.enabled
+                                    ? 'bg-emerald-600'
+                                    : 'bg-slate-300 dark:bg-slate-600'
+                                }`}
+                              >
+                                <span
+                                  className={`absolute top-0.5 w-3 h-3 rounded-full bg-white transition-transform ${
+                                    cat.enabled ? 'left-3.5' : 'left-0.5'
+                                  }`}
+                                />
+                              </span>
+                              <span>{cat.enabled ? 'চালু (ON)' : 'বন্ধ (OFF)'}</span>
+                            </button>
+
+                            {!isEditingThisCat && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingCatId(cat.id);
+                                  setEditingCatText(cat.name);
+                                }}
+                                aria-label={`${cat.name} এডিট`}
+                                className="w-8 h-8 flex items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800 cursor-pointer"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteCategory(cat.id)}
+                              aria-label={`${cat.name} ডিলিট`}
+                              className="w-8 h-8 flex items-center justify-center rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/60 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {isExpanded && (
+                          <div className="px-3 sm:px-4 pb-3.5 pt-2.5 border-t border-slate-200/80 dark:border-slate-700/80 space-y-3 bg-white/70 dark:bg-slate-900/50 rounded-b-xl">
+                            <div className="flex flex-col sm:flex-row gap-2 max-w-md">
+                              <input
+                                type="text"
+                                value={newSubcategoryByCat[cat.id] || ''}
+                                onChange={(e) =>
+                                  setNewSubcategoryByCat((prev) => ({
+                                    ...prev,
+                                    [cat.id]: e.target.value,
+                                  }))
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    handleAddSubcategory(cat.id);
+                                  }
+                                }}
+                                placeholder={`"${cat.name}"-এ নতুন সাব-ক্যাটাগরি যোগ করুন...`}
+                                className="flex-1 h-9 px-3 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleAddSubcategory(cat.id)}
+                                className="h-9 px-3.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold inline-flex items-center justify-center gap-1 cursor-pointer shrink-0"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                                <span>সাব-ক্যাটাগরি যোগ</span>
+                              </button>
+                            </div>
+
+                            {cat.subcategories.length === 0 ? (
+                              <p className="text-xs text-slate-500 dark:text-slate-400">
+                                এই ক্যাটাগরিতে এখনো কোনো সাব-ক্যাটাগরি নেই। উপরের বক্স থেকে যোগ করুন।
+                              </p>
+                            ) : (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                                {cat.subcategories.map((sub) => {
+                                  const subKey = `${cat.id}::${sub.id}`;
+                                  const isEditingSub = editingSubKey === subKey;
+                                  return (
+                                    <div
+                                      key={sub.id}
+                                      className={`px-2.5 py-2 rounded-lg border flex items-center justify-between gap-2 text-xs ${
+                                        sub.enabled
+                                          ? 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100'
+                                          : 'bg-slate-100 dark:bg-slate-900 border-slate-200/70 dark:border-slate-800 text-slate-500 dark:text-slate-400'
+                                      }`}
+                                    >
+                                      {isEditingSub ? (
+                                        <div className="flex items-center gap-1 flex-1 min-w-0">
+                                          <input
+                                            type="text"
+                                            value={editingSubText}
+                                            onChange={(e) => setEditingSubText(e.target.value)}
+                                            onKeyDown={(e) => {
+                                              if (e.key === 'Enter') {
+                                                e.preventDefault();
+                                                handleSaveEditSubcategory(cat.id, sub.id);
+                                              }
+                                            }}
+                                            className="h-7 flex-1 min-w-0 px-2 rounded border border-teal-600 bg-white dark:bg-slate-900 text-slate-900 dark:text-white text-xs focus:outline-none"
+                                            autoFocus
+                                          />
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              handleSaveEditSubcategory(cat.id, sub.id)
+                                            }
+                                            aria-label="সেভ"
+                                            className="p-1 text-emerald-600 cursor-pointer"
+                                          >
+                                            <Check className="w-3.5 h-3.5" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => setEditingSubKey(null)}
+                                            aria-label="বাতিল"
+                                            className="p-1 text-slate-400 cursor-pointer"
+                                          >
+                                            <X className="w-3.5 h-3.5" />
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <>
+                                          <span className="font-medium truncate flex-1">
+                                            {sub.name}
+                                          </span>
+                                          <div className="flex items-center gap-1 shrink-0">
+                                            <button
+                                              type="button"
+                                              role="switch"
+                                              aria-checked={sub.enabled}
+                                              onClick={() =>
+                                                handleToggleSubcategory(cat.id, sub.id)
+                                              }
+                                              title={
+                                                sub.enabled
+                                                  ? 'চালু আছে — বন্ধ করতে ক্লিক করুন'
+                                                  : 'বন্ধ আছে — চালু করতে ক্লিক করুন'
+                                              }
+                                              className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer transition-colors ${
+                                                sub.enabled
+                                                  ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300'
+                                                  : 'bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
+                                              }`}
+                                            >
+                                              {sub.enabled ? 'ON' : 'OFF'}
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setEditingSubKey(subKey);
+                                                setEditingSubText(sub.name);
+                                              }}
+                                              aria-label={`${sub.name} এডিট`}
+                                              className="p-1 text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                                            >
+                                              <Pencil className="w-3 h-3" />
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                handleDeleteSubcategory(cat.id, sub.id)
+                                              }
+                                              aria-label={`${sub.name} ডিলিট`}
+                                              className="p-1 text-rose-500 hover:text-rose-700 cursor-pointer"
+                                            >
+                                              <Trash2 className="w-3 h-3" />
+                                            </button>
+                                          </div>
+                                        </>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -1495,18 +1933,66 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                     </div>
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                        ক্যাটাগরি
+                        মূল ক্যাটাগরি *
                       </label>
                       <select
-                        value={productForm.category}
+                        required
+                        value={
+                          activeMainCategories.some((c) => c.name === productForm.category)
+                            ? productForm.category
+                            : ''
+                        }
+                        onChange={(e) => {
+                          const nextCatName = e.target.value;
+                          const matchedCat = activeMainCategories.find(
+                            (c) => c.name === nextCatName
+                          );
+                          const firstEnabledSub = matchedCat?.subcategories.find(
+                            (s) => s.enabled
+                          );
+                          setProductForm({
+                            ...productForm,
+                            category: nextCatName,
+                            subcategory: firstEnabledSub?.name || '',
+                          });
+                        }}
+                        className="w-full h-10 px-3 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none"
+                      >
+                        <option value="">মূল ক্যাটাগরি নির্বাচন করুন</option>
+                        {activeMainCategories.map((cat) => (
+                          <option key={cat.id} value={cat.name}>
+                            {cat.name}
+                          </option>
+                        ))}
+                      </select>
+                      {productForm.category &&
+                        !activeMainCategories.some((c) => c.name === productForm.category) && (
+                          <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-1">
+                            পূর্ববর্তী ক্যাটাগরি ({productForm.category}) বর্তমানে Off বা তালিকায় নেই — চালু একটি ক্যাটাগরি বেছে নিন।
+                          </p>
+                        )}
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        সাব-ক্যাটাগরি
+                      </label>
+                      <select
+                        value={
+                          activeSubcategoriesForForm.some(
+                            (s) => s.name === productForm.subcategory
+                          )
+                            ? productForm.subcategory || ''
+                            : ''
+                        }
                         onChange={(e) =>
-                          setProductForm({ ...productForm, category: e.target.value })
+                          setProductForm({ ...productForm, subcategory: e.target.value })
                         }
                         className="w-full h-10 px-3 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none"
                       >
-                        {productCategoryOptions.map((cat) => (
-                          <option key={cat} value={cat}>
-                            {cat}
+                        <option value="">সাব-ক্যাটাগরি নির্বাচন করুন (ঐচ্ছিক)</option>
+                        {activeSubcategoriesForForm.map((sub) => (
+                          <option key={sub.id} value={sub.name}>
+                            {sub.name}
                           </option>
                         ))}
                       </select>
@@ -1826,7 +2312,9 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                     </div>
                     <div className="flex-1 min-w-0">
                       <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                        {p.category} {p.label ? `· ${p.label}` : ''}
+                        {p.category}
+                        {p.subcategory ? ` › ${p.subcategory}` : ''}
+                        {p.label ? ` · ${p.label}` : ''}
                       </p>
                       <h4 className="text-sm font-bold text-slate-900 dark:text-white truncate">
                         {p.name}
@@ -2338,7 +2826,11 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                       try {
                         const reset = await onResetDemo();
                         setDraftSettings(reset.settings);
-                        if (reset.categories) setDraftCategories(reset.categories);
+                        setDraftCategoryTree(
+                          normalizeCategoryTree(reset.categoryTree, reset.categories)
+                        );
+                        setDraftPolicies(normalizePolicies(reset.policies));
+                        setPolicyResetCounter((c) => c + 1);
                         setDraftProducts(reset.products);
                         setDraftPayments(reset.paymentMethods);
                         setDraftDelivery(reset.delivery);
@@ -2573,6 +3065,109 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
               )}
             </div>
           )}
+
+          {/* TAB: POLICIES (5 English-titled Policy Pages + Rich Text Editor) */}
+          {activeTab === 'policies' && (() => {
+            const currentPolicy =
+              draftPolicies.find((p) => p.id === activePolicyEditId) || draftPolicies[0];
+            return (
+              <div className="space-y-5 max-w-4xl">
+                <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                        <FileText className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                        <span>স্টোর পলিসি পেজ ম্যানেজার (৫টি পেজ)</span>
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        পেজগুলোর শিরোনাম ইংরেজিতে থাকবে; নিচের Rich Text Editor ব্যবহার করে বাংলায় বোল্ড, কালার, প্যারাগ্রাফ ও অ্যালাইনমেন্টসহ লেখা সাজিয়ে সেভ করুন।
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* 5 Policy Selector Buttons */}
+                  <div className="flex flex-wrap gap-2">
+                    {draftPolicies.map((pol) => {
+                      const active = pol.id === currentPolicy.id;
+                      return (
+                        <button
+                          key={pol.id}
+                          type="button"
+                          onClick={() => setActivePolicyEditId(pol.id)}
+                          className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                            active
+                              ? 'bg-teal-700 dark:bg-teal-600 text-white shadow-xs'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700'
+                          }`}
+                        >
+                          {pol.title}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Active Policy Editor */}
+                  <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                          নির্বাচিত পলিসি পেজ:
+                        </p>
+                        <h4 className="text-base font-bold text-slate-900 dark:text-white">
+                          {currentPolicy.title}
+                        </h4>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const defaultItem = cloneDefaultPolicies().find(
+                            (d) => d.id === currentPolicy.id
+                          );
+                          if (!defaultItem) return;
+                          updatePolicies(
+                            draftPolicies.map((p) =>
+                              p.id === currentPolicy.id
+                                ? {
+                                    ...p,
+                                    contentHtml: defaultItem.contentHtml,
+                                    updatedAt: new Date().toLocaleDateString('bn-BD'),
+                                  }
+                                : p
+                            )
+                          );
+                          setPolicyResetCounter((c) => c + 1);
+                          onNotify(`"${currentPolicy.title}" ডিফল্ট বাংলা লেখায় রিসেট হয়েছে`);
+                        }}
+                        className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>ডিফল্ট বাংলা লেখা লোড</span>
+                      </button>
+                    </div>
+
+                    <RichTextEditor
+                      editorKey={`${currentPolicy.id}-${policyResetCounter}`}
+                      value={currentPolicy.contentHtml}
+                      onChange={(cleanHtml) => {
+                        const todayLabel = new Date().toLocaleDateString('bn-BD');
+                        updatePolicies(
+                          draftPolicies.map((p) =>
+                            p.id === currentPolicy.id
+                              ? { ...p, contentHtml: cleanHtml, updatedAt: todayLabel }
+                              : p
+                          )
+                        );
+                      }}
+                    />
+
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      টিপস: যেকোনো লেখা মাউস/টাচ দিয়ে সিলেক্ট করে বোল্ড, কালার, বাম/মাঝ/ডান অ্যালাইনমেন্ট দিন। কাজ শেষে নিচের "পরিবর্তন সেভ করুন" বাটনে ক্লিক করলে Firebase ও কাস্টমার সাইটে লাইভ হবে।
+                    </p>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* TAB 6: SECURITY & FIREBASE ACCESS */}
           {activeTab === 'security' && (
