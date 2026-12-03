@@ -41,23 +41,32 @@ import {
 import {
   AdminSaveSnapshot,
   areProductListsEqual,
+  areProductsEqual,
   areStoreConfigsEqual,
   cloneDefaultCategoryTree,
   cloneDefaultPolicies,
+  deleteSingleProductFromFirestore,
   deriveEnabledCategoryNames,
+  mergeProductsWithPending,
   normalizeAdminPayloadForClient,
   normalizeCategoryTree,
   normalizePolicies,
   prefetchProductsViaRest,
   prefetchPublicStoreConfigViaRest,
-  readCachedProducts,
-  readCachedStoreConfig,
+  readCachedProductsMeta,
+  readCachedStoreConfigMeta,
+  readPendingAdminSync,
+  recordPendingProductDelete,
+  recordPendingProductUpsert,
+  recordPendingStoreConfig,
   saveAllAdminChangesToFirestore,
   seedInitialStoreToFirestore,
   StoreConfigDoc,
   subscribeToAdminOrders,
   subscribeToProducts,
   subscribeToPublicStoreConfig,
+  upsertSingleProductToFirestore,
+  upsertStoreConfigToFirestore,
   writeCachedProducts,
   writeCachedProductsIdle,
   writeCachedStoreConfig,
@@ -116,44 +125,70 @@ const INITIAL_SHELL_ADS: { mid_grid: AdSlotConfig; bottom: AdSlotConfig } = {
 };
 
 export default function App() {
-  // Instant 0ms hydration from non-PII localStorage cache, silently synced by Firestore in background
-  const initialCachedConfig = useMemo(() => readCachedStoreConfig(), []);
-  const initialCachedProducts = useMemo(() => readCachedProducts(), []);
+  // Instant 0ms hydration from timestamped localStorage cache + pending sync queue
+  const initialCachedConfigMeta = useMemo(() => readCachedStoreConfigMeta(), []);
+  const initialCachedProductsMeta = useMemo(() => readCachedProductsMeta(), []);
+  const initialPendingSync = useMemo(() => readPendingAdminSync(), []);
+
+  const initialHydratedConfig = useMemo<StoreConfigDoc | null>(() => {
+    const cached = initialCachedConfigMeta?.config ?? null;
+    const pendingCfg = initialPendingSync.config;
+    if (
+      pendingCfg &&
+      (!cached || pendingCfg.updatedAtMs >= (initialCachedConfigMeta?.cachedAt || 0))
+    ) {
+      return pendingCfg.data;
+    }
+    return cached;
+  }, [initialCachedConfigMeta, initialPendingSync]);
+
+  const initialHydratedProducts = useMemo<Product[] | null>(() => {
+    const hasPending =
+      Object.keys(initialPendingSync.productUpserts).length > 0 ||
+      Object.keys(initialPendingSync.productDeletes).length > 0;
+    if (initialCachedProductsMeta === null && !hasPending) {
+      return null;
+    }
+    return mergeProductsWithPending(
+      initialCachedProductsMeta?.products ?? [],
+      initialPendingSync
+    );
+  }, [initialCachedProductsMeta, initialPendingSync]);
 
   const [settings, setSettings] = useState<ShopSettings>(
-    () => initialCachedConfig?.settings ?? INITIAL_SHELL_SETTINGS
+    () => initialHydratedConfig?.settings ?? INITIAL_SHELL_SETTINGS
   );
   const [categories, setCategories] = useState<string[]>(
-    () => initialCachedConfig?.categories ?? []
+    () => initialHydratedConfig?.categories ?? []
   );
   const [categoryTree, setCategoryTree] = useState<CategoryConfig[]>(
-    () => initialCachedConfig?.categoryTree ?? []
+    () => initialHydratedConfig?.categoryTree ?? []
   );
   const [policies, setPolicies] = useState<PolicyPageConfig[]>(
-    () => initialCachedConfig?.policies ?? cloneDefaultPolicies()
+    () => initialHydratedConfig?.policies ?? cloneDefaultPolicies()
   );
   const [products, setProducts] = useState<Product[]>(
-    () => initialCachedProducts ?? []
+    () => initialHydratedProducts ?? []
   );
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethodConfig[]>(
-    () => initialCachedConfig?.paymentMethods ?? DEFAULT_PAYMENT_METHODS
+    () => initialHydratedConfig?.paymentMethods ?? DEFAULT_PAYMENT_METHODS
   );
   const [delivery, setDelivery] = useState<DeliveryConfig>(
-    () => initialCachedConfig?.delivery ?? DEFAULT_DELIVERY_CONFIG
+    () => initialHydratedConfig?.delivery ?? DEFAULT_DELIVERY_CONFIG
   );
   const [ads, setAds] = useState<{ mid_grid: AdSlotConfig; bottom: AdSlotConfig }>(
-    () => initialCachedConfig?.ads ?? INITIAL_SHELL_ADS
+    () => initialHydratedConfig?.ads ?? INITIAL_SHELL_ADS
   );
   const [adminOrders, setAdminOrders] = useState<Order[]>([]);
 
   const [storeConfigLoaded, setStoreConfigLoaded] = useState<boolean>(
-    () => Boolean(initialCachedConfig)
+    () => Boolean(initialHydratedConfig)
   );
   const [storeExistsInDb, setStoreExistsInDb] = useState<boolean | null>(
-    () => (initialCachedConfig ? true : null)
+    () => (initialHydratedConfig ? true : null)
   );
   const [productsLoaded, setProductsLoaded] = useState<boolean>(
-    () => initialCachedProducts !== null
+    () => initialHydratedProducts !== null
   );
 
   // Cart & Day/Night Theme State (in-memory React state, zero localStorage)
@@ -185,13 +220,25 @@ export default function App() {
   const secretClickTimesRef = useRef<number[]>([]);
   const liveConfigArrivedRef = useRef(false);
   const liveProductsArrivedRef = useRef(false);
-  const storeConfigLoadedRef = useRef(Boolean(initialCachedConfig));
-  const productsLoadedRef = useRef(initialCachedProducts !== null);
+  const storeConfigLoadedRef = useRef(Boolean(initialHydratedConfig));
+  const productsLoadedRef = useRef(initialHydratedProducts !== null);
   const pendingBackgroundSyncsRef = useRef(0);
+  const configTimestampRef = useRef<number>(
+    Math.max(
+      initialCachedConfigMeta?.cachedAt || 0,
+      initialPendingSync.config?.updatedAtMs || 0
+    )
+  );
+  const productsTimestampRef = useRef<number>(
+    Math.max(
+      initialCachedProductsMeta?.cachedAt || 0,
+      ...Object.values(initialPendingSync.productUpserts).map((u) => u.updatedAtMs || 0)
+    )
+  );
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const snapshotStateRef = useRef<AdminSaveSnapshot>({
-    storeExistsInDb: Boolean(initialCachedConfig),
-    config: initialCachedConfig ?? {
+    storeExistsInDb: Boolean(initialHydratedConfig),
+    config: initialHydratedConfig ?? {
       settings: INITIAL_SHELL_SETTINGS,
       categories: [],
       categoryTree: [],
@@ -200,7 +247,7 @@ export default function App() {
       delivery: DEFAULT_DELIVERY_CONFIG,
       ads: INITIAL_SHELL_ADS,
     },
-    products: initialCachedProducts ?? [],
+    products: initialHydratedProducts ?? [],
     orders: [],
   });
 
@@ -260,9 +307,21 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
 
-    const applyIncomingConfig = (data: StoreConfigDoc & { existsInDb: boolean }) => {
+    const applyIncomingConfig = (
+      data: StoreConfigDoc & { existsInDb: boolean; fromCache?: boolean }
+    ) => {
       // Never let stale pre-commit Firestore snapshots overwrite optimistic admin saves
       if (pendingBackgroundSyncsRef.current > 0) return;
+
+      const incomingTs = data.updatedAtMs || 0;
+      if (data.fromCache && configTimestampRef.current > incomingTs) {
+        return;
+      }
+
+      const pendingSync = readPendingAdminSync();
+      if (pendingSync.config && pendingSync.config.updatedAtMs > incomingTs) {
+        return;
+      }
 
       const nextConfig: StoreConfigDoc = data.existsInDb
         ? {
@@ -273,6 +332,7 @@ export default function App() {
             paymentMethods: data.paymentMethods,
             delivery: data.delivery,
             ads: data.ads,
+            updatedAtMs: incomingTs,
           }
         : {
             settings: INITIAL_SHELL_SETTINGS,
@@ -282,6 +342,7 @@ export default function App() {
             paymentMethods: DEFAULT_PAYMENT_METHODS,
             delivery: DEFAULT_DELIVERY_CONFIG,
             ads: INITIAL_SHELL_ADS,
+            updatedAtMs: 0,
           };
 
       const isIdenticalToCurrent =
@@ -291,10 +352,12 @@ export default function App() {
         (!data.existsInDb || areStoreConfigsEqual(snapshotStateRef.current.config, nextConfig));
 
       if (isIdenticalToCurrent) {
+        configTimestampRef.current = Math.max(configTimestampRef.current, incomingTs);
         return;
       }
 
       storeConfigLoadedRef.current = true;
+      configTimestampRef.current = Math.max(configTimestampRef.current, incomingTs);
       snapshotStateRef.current = {
         ...snapshotStateRef.current,
         storeExistsInDb: data.existsInDb,
@@ -316,7 +379,7 @@ export default function App() {
       writeCachedStoreConfigIdle(data.existsInDb ? nextConfig : null);
     };
 
-    if (!initialCachedConfig) {
+    if (!initialHydratedConfig) {
       prefetchPublicStoreConfigViaRest().then((data) => {
         if (cancelled || !data || liveConfigArrivedRef.current) return;
         applyIncomingConfig(data);
@@ -338,49 +401,72 @@ export default function App() {
       cancelled = true;
       unsubscribe();
     };
-  }, [initialCachedConfig]);
+  }, [initialHydratedConfig]);
 
   // Subscribe to Public Products (`products`) + fast REST prefetch on cold cache
   useEffect(() => {
     let cancelled = false;
 
-    const applyIncomingProducts = (incomingProducts: Product[]) => {
+    const applyIncomingProducts = (
+      incomingProducts: Product[],
+      meta: { fromCache: boolean; maxUpdatedAtMs: number }
+    ) => {
       // Never let stale pre-commit Firestore snapshots overwrite optimistic admin saves
       if (pendingBackgroundSyncsRef.current > 0) return;
+
+      // Ignore older Firestore IndexedDB cache if our localStorage cache has newer writes
+      if (meta.fromCache && productsTimestampRef.current > meta.maxUpdatedAtMs) {
+        return;
+      }
+
+      const pendingSync = readPendingAdminSync();
+      const mergedProducts = mergeProductsWithPending(incomingProducts, pendingSync);
 
       if (
         productsLoadedRef.current &&
         snapshotStateRef.current.products &&
-        areProductListsEqual(snapshotStateRef.current.products, incomingProducts)
+        areProductListsEqual(snapshotStateRef.current.products, mergedProducts)
       ) {
+        productsTimestampRef.current = Math.max(
+          productsTimestampRef.current,
+          meta.maxUpdatedAtMs
+        );
         return;
       }
 
       productsLoadedRef.current = true;
+      productsTimestampRef.current = Math.max(
+        productsTimestampRef.current,
+        meta.maxUpdatedAtMs
+      );
       snapshotStateRef.current = {
         ...snapshotStateRef.current,
-        products: incomingProducts,
+        products: mergedProducts,
       };
 
       startTransition(() => {
-        setProducts(incomingProducts);
+        setProducts(mergedProducts);
         setProductsLoaded(true);
       });
 
-      writeCachedProductsIdle(incomingProducts);
+      writeCachedProductsIdle(mergedProducts);
     };
 
-    if (initialCachedProducts === null) {
+    if (initialHydratedProducts === null) {
       prefetchProductsViaRest().then((fastProducts) => {
         if (cancelled || !fastProducts || liveProductsArrivedRef.current) return;
-        applyIncomingProducts(fastProducts);
+        const maxUpdatedAtMs = fastProducts.reduce(
+          (mx, p) => Math.max(mx, p.updatedAtMs || 0),
+          0
+        );
+        applyIncomingProducts(fastProducts, { fromCache: false, maxUpdatedAtMs });
       });
     }
 
     const unsubscribe = subscribeToProducts(
-      (liveProducts) => {
+      (liveProducts, meta) => {
         liveProductsArrivedRef.current = true;
-        applyIncomingProducts(liveProducts);
+        applyIncomingProducts(liveProducts, meta);
       },
       (err) => {
         console.error('Products subscription error:', err);
@@ -392,7 +478,7 @@ export default function App() {
       cancelled = true;
       unsubscribe();
     };
-  }, [initialCachedProducts]);
+  }, [initialHydratedProducts]);
 
   // Seed initial store structure to Firestore once when an authorized Admin signs in to an empty DB
   useEffect(() => {
@@ -415,6 +501,49 @@ export default function App() {
         });
     }
   }, [storeConfigLoaded, storeExistsInDb, isAdminUnlocked, adminUser]);
+
+  // Auto-replay any pending offline/local admin changes once Admin authenticates
+  useEffect(() => {
+    if (!isAuthReady || !isAdminUnlocked || !isAuthorizedAdminUser(adminUser)) return;
+    const pending = readPendingAdminSync();
+    const pendingUpserts = Object.values(pending.productUpserts);
+    const pendingDeletes = Object.keys(pending.productDeletes);
+    if (!pending.config && pendingUpserts.length === 0 && pendingDeletes.length === 0) {
+      return;
+    }
+
+    let cancelled = false;
+    pendingBackgroundSyncsRef.current += 1;
+    saveQueueRef.current = saveQueueRef.current
+      .then(async () => {
+        if (cancelled) return;
+        if (pending.config) {
+          await upsertStoreConfigToFirestore(pending.config.data, adminUser?.email || '');
+        }
+        for (const entry of pendingUpserts) {
+          await upsertSingleProductToFirestore(entry.product, entry.sortOrder);
+        }
+        for (const delId of pendingDeletes) {
+          await deleteSingleProductFromFirestore(delId);
+        }
+        if (!cancelled) {
+          showToast('অপেক্ষমাণ লোকাল পরিবর্তন Firebase-এ সফলভাবে সিংক হয়েছে!');
+        }
+      })
+      .catch((err) => {
+        console.error('Pending admin sync replay error:', err);
+      })
+      .finally(() => {
+        pendingBackgroundSyncsRef.current = Math.max(
+          0,
+          pendingBackgroundSyncsRef.current - 1
+        );
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthReady, isAdminUnlocked, adminUser]);
 
   // Subscribe to Admin Orders ONLY when verified Admin is unlocked
   useEffect(() => {
@@ -497,7 +626,7 @@ export default function App() {
     }
   }, [activeSubcategories, selectedSubcategory]);
 
-  const filteredProducts = useMemo(() => {
+  const activeCatalogProducts = useMemo(() => {
     const disabledMainSet = new Set(
       categoryTree.filter((c) => !c.enabled && c.name.trim()).map((c) => c.name.trim())
     );
@@ -511,12 +640,18 @@ export default function App() {
       });
     });
 
-    const q = searchQuery.trim().toLowerCase();
     return products.filter((p) => {
       if (disabledMainSet.has(p.category)) return false;
       if (p.subcategory && disabledSubKeySet.has(`${p.category}|||${p.subcategory}`)) {
         return false;
       }
+      return true;
+    });
+  }, [products, categoryTree]);
+
+  const filteredProducts = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return activeCatalogProducts.filter((p) => {
       const catMatch = selectedCategory === 'সব' || p.category === selectedCategory;
       const subMatch =
         selectedCategory === 'সব' ||
@@ -530,7 +665,7 @@ export default function App() {
         p.description.toLowerCase().includes(q);
       return catMatch && subMatch && queryMatch;
     });
-  }, [products, categoryTree, selectedCategory, selectedSubcategory, searchQuery]);
+  }, [activeCatalogProducts, selectedCategory, selectedSubcategory, searchQuery]);
 
   // Variant & Size-aware Cart Actions
   const appendEntriesToCart = (product: Product, entries: VariantOrderEntry[]) => {
@@ -806,18 +941,112 @@ export default function App() {
     showToast('অ্যাডমিন প্যানেল থেকে লগআউট সম্পন্ন');
   };
 
-  const applyOptimisticAndSyncInBackground = (payload: {
-    settings: ShopSettings;
-    categories: string[];
-    categoryTree: CategoryConfig[];
-    policies: PolicyPageConfig[];
-    products: Product[];
-    paymentMethods: PaymentMethodConfig[];
-    delivery: DeliveryConfig;
-    ads: { mid_grid: AdSlotConfig; bottom: AdSlotConfig };
-    orders: Order[];
-  }) => {
+  const handleUpsertSingleProduct = async (
+    product: Product,
+    sortOrder?: number
+  ): Promise<Product> => {
+    const now = Date.now();
+    const currentList = snapshotStateRef.current.products || [];
+    const existingIdx = currentList.findIndex((p) => p.id === product.id);
+    const resolvedSortOrder =
+      typeof sortOrder === 'number'
+        ? sortOrder
+        : typeof product.sortOrder === 'number'
+        ? product.sortOrder
+        : existingIdx !== -1
+        ? currentList[existingIdx].sortOrder ?? existingIdx
+        : currentList.reduce((min, p, idx) => Math.min(min, p.sortOrder ?? idx), 0) - 1;
+
+    const optimisticProduct: Product = {
+      ...product,
+      sortOrder: resolvedSortOrder,
+      updatedAtMs: now,
+    };
+
+    const nextList =
+      existingIdx !== -1
+        ? currentList.map((p) => (p.id === product.id ? optimisticProduct : p))
+        : [optimisticProduct, ...currentList];
+    nextList.sort((a, b) => (a.sortOrder ?? 9999) - (b.sortOrder ?? 9999));
+
+    productsLoadedRef.current = true;
+    productsTimestampRef.current = now;
+    snapshotStateRef.current = {
+      ...snapshotStateRef.current,
+      products: nextList,
+    };
+    setProducts(nextList);
+    setProductsLoaded(true);
+    writeCachedProducts(nextList, now);
+    recordPendingProductUpsert(optimisticProduct, resolvedSortOrder, now);
+
+    pendingBackgroundSyncsRef.current += 1;
+    try {
+      const savedProduct = await upsertSingleProductToFirestore(
+        optimisticProduct,
+        resolvedSortOrder
+      );
+      const syncedList = (snapshotStateRef.current.products || nextList).map((p) =>
+        p.id === savedProduct.id ? savedProduct : p
+      );
+      snapshotStateRef.current = {
+        ...snapshotStateRef.current,
+        products: syncedList,
+      };
+      setProducts(syncedList);
+      writeCachedProducts(syncedList, savedProduct.updatedAtMs || Date.now());
+      return savedProduct;
+    } finally {
+      pendingBackgroundSyncsRef.current = Math.max(
+        0,
+        pendingBackgroundSyncsRef.current - 1
+      );
+    }
+  };
+
+  const handleDeleteSingleProduct = async (productId: string): Promise<void> => {
+    const now = Date.now();
+    const currentList = snapshotStateRef.current.products || [];
+    const nextList = currentList.filter((p) => p.id !== productId);
+
+    productsLoadedRef.current = true;
+    productsTimestampRef.current = now;
+    snapshotStateRef.current = {
+      ...snapshotStateRef.current,
+      products: nextList,
+    };
+    setProducts(nextList);
+    setProductsLoaded(true);
+    writeCachedProducts(nextList, now);
+    recordPendingProductDelete(productId, now);
+
+    pendingBackgroundSyncsRef.current += 1;
+    try {
+      await deleteSingleProductFromFirestore(productId);
+    } finally {
+      pendingBackgroundSyncsRef.current = Math.max(
+        0,
+        pendingBackgroundSyncsRef.current - 1
+      );
+    }
+  };
+
+  const commitAdminChanges = async (
+    payload: {
+      settings: ShopSettings;
+      categories: string[];
+      categoryTree: CategoryConfig[];
+      policies: PolicyPageConfig[];
+      products: Product[];
+      paymentMethods: PaymentMethodConfig[];
+      delivery: DeliveryConfig;
+      ads: { mid_grid: AdSlotConfig; bottom: AdSlotConfig };
+      orders: Order[];
+    },
+    explicitDeletedProductIds: string[]
+  ): Promise<void> => {
     const email = adminUser?.email || '';
+    const now = Date.now();
     const prevSnapshot: AdminSaveSnapshot = {
       storeExistsInDb: snapshotStateRef.current.storeExistsInDb,
       config: snapshotStateRef.current.config,
@@ -827,9 +1056,11 @@ export default function App() {
 
     const normalized = normalizeAdminPayloadForClient(payload);
 
-    // 1. Instant 0ms optimistic update in React state & localStorage cache
+    // 1. Instant 0ms optimistic update in React state, localStorage & durable pending queue
     storeConfigLoadedRef.current = true;
     productsLoadedRef.current = true;
+    configTimestampRef.current = now;
+    productsTimestampRef.current = now;
     snapshotStateRef.current = {
       storeExistsInDb: true,
       config: normalized.config,
@@ -850,49 +1081,61 @@ export default function App() {
     setProducts(normalized.products);
     setAdminOrders(normalized.orders);
 
-    writeCachedStoreConfig(normalized.config);
-    writeCachedProducts(normalized.products);
+    writeCachedStoreConfig(normalized.config, now);
+    writeCachedProducts(normalized.products, now);
+    recordPendingStoreConfig(normalized.config, now);
+    const prevProductById = new Map((prevSnapshot.products || []).map((p) => [p.id, p]));
+    normalized.products.forEach((p, idx) => {
+      const prevP = prevProductById.get(p.id);
+      if (!prevP || !areProductsEqual(prevP, p) || prevP.sortOrder !== idx) {
+        recordPendingProductUpsert(p, idx, now);
+      }
+    });
+    explicitDeletedProductIds.forEach((delId) => recordPendingProductDelete(delId, now));
 
-    // 2. Non-blocking serialized background diff-sync to Firestore
-    const existingIdsForDiff = prevSnapshot.storeExistsInDb
-      ? (prevSnapshot.products || []).map((p) => p.id)
-      : [];
+    // 2. Serialized Firestore commit (per-product independent docs, zero implicit deletes)
     const existingOrdersForDiff = prevSnapshot.orders || [];
-
     pendingBackgroundSyncsRef.current += 1;
-    saveQueueRef.current = saveQueueRef.current.then(async () => {
-      try {
+
+    const task = saveQueueRef.current
+      .catch(() => undefined)
+      .then(async () => {
         await saveAllAdminChangesToFirestore(
           payload,
-          existingIdsForDiff,
+          explicitDeletedProductIds,
           existingOrdersForDiff,
           email,
           prevSnapshot
         );
-      } catch (err) {
-        console.error('Background Firestore sync error:', err);
-        showToast('লোকাল সেভ সম্পন্ন, তবে Firebase-এ সিংক করতে সমস্যা হয়েছে — পুনরায় সেভ করুন');
-      } finally {
-        pendingBackgroundSyncsRef.current = Math.max(
-          0,
-          pendingBackgroundSyncsRef.current - 1
-        );
-      }
-    });
+      });
+
+    saveQueueRef.current = task.catch(() => undefined);
+
+    try {
+      await task;
+    } finally {
+      pendingBackgroundSyncsRef.current = Math.max(
+        0,
+        pendingBackgroundSyncsRef.current - 1
+      );
+    }
   };
 
-  const handleSaveAllAdminChanges = async (payload: {
-    settings: ShopSettings;
-    categories: string[];
-    categoryTree: CategoryConfig[];
-    policies: PolicyPageConfig[];
-    products: Product[];
-    paymentMethods: PaymentMethodConfig[];
-    delivery: DeliveryConfig;
-    ads: { mid_grid: AdSlotConfig; bottom: AdSlotConfig };
-    orders: Order[];
-  }) => {
-    applyOptimisticAndSyncInBackground(payload);
+  const handleSaveAllAdminChanges = async (
+    payload: {
+      settings: ShopSettings;
+      categories: string[];
+      categoryTree: CategoryConfig[];
+      policies: PolicyPageConfig[];
+      products: Product[];
+      paymentMethods: PaymentMethodConfig[];
+      delivery: DeliveryConfig;
+      ads: { mid_grid: AdSlotConfig; bottom: AdSlotConfig };
+      orders: Order[];
+    },
+    explicitDeletedProductIds: string[] = []
+  ) => {
+    await commitAdminChanges(payload, explicitDeletedProductIds);
   };
 
   const handleImportBackup = async (payload: StoreBackupPayload) => {
@@ -910,35 +1153,45 @@ export default function App() {
     };
     const nextTree = normalizeCategoryTree(payload.categoryTree, payload.categories);
     const nextPolicies = normalizePolicies(payload.policies);
-    applyOptimisticAndSyncInBackground({
-      settings: mergedSettings,
-      categories: deriveEnabledCategoryNames(nextTree),
-      categoryTree: nextTree,
-      policies: nextPolicies,
-      products: payload.products,
-      paymentMethods: payload.paymentMethods || paymentMethods,
-      delivery: payload.delivery
-        ? { ...DEFAULT_DELIVERY_CONFIG, ...payload.delivery }
-        : delivery,
-      ads: payload.ads || ads,
-      orders: payload.orders || adminOrders,
-    });
+    await commitAdminChanges(
+      {
+        settings: mergedSettings,
+        categories: deriveEnabledCategoryNames(nextTree),
+        categoryTree: nextTree,
+        policies: nextPolicies,
+        products: payload.products,
+        paymentMethods: payload.paymentMethods || paymentMethods,
+        delivery: payload.delivery
+          ? { ...DEFAULT_DELIVERY_CONFIG, ...payload.delivery }
+          : delivery,
+        ads: payload.ads || ads,
+        orders: payload.orders || adminOrders,
+      },
+      []
+    );
   };
 
   const handleResetDemo = async (): Promise<StoreBackupPayload> => {
     const defaultTree = cloneDefaultCategoryTree();
     const defaultPolicies = cloneDefaultPolicies();
-    applyOptimisticAndSyncInBackground({
-      settings: DEFAULT_SHOP_SETTINGS,
-      categories: DEFAULT_CATEGORIES,
-      categoryTree: defaultTree,
-      policies: defaultPolicies,
-      products: DEFAULT_PRODUCTS,
-      paymentMethods: DEFAULT_PAYMENT_METHODS,
-      delivery: DEFAULT_DELIVERY_CONFIG,
-      ads: DEFAULT_ADS,
-      orders: DEFAULT_ORDERS,
-    });
+    const defaultIdSet = new Set(DEFAULT_PRODUCTS.map((p) => p.id));
+    const explicitDeletes = (snapshotStateRef.current.products || [])
+      .map((p) => p.id)
+      .filter((id) => !defaultIdSet.has(id));
+    await commitAdminChanges(
+      {
+        settings: DEFAULT_SHOP_SETTINGS,
+        categories: DEFAULT_CATEGORIES,
+        categoryTree: defaultTree,
+        policies: defaultPolicies,
+        products: DEFAULT_PRODUCTS,
+        paymentMethods: DEFAULT_PAYMENT_METHODS,
+        delivery: DEFAULT_DELIVERY_CONFIG,
+        ads: DEFAULT_ADS,
+        orders: DEFAULT_ORDERS,
+      },
+      explicitDeletes
+    );
     return {
       version: 6,
       exportedAt: new Date().toISOString(),
@@ -1093,7 +1346,25 @@ export default function App() {
                 </h2>
                 {productsLoaded ? (
                   <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-                    মোট {filteredProducts.length}টি পণ্য প্রদর্শিত হচ্ছে
+                    {selectedCategory === 'সব' &&
+                    selectedSubcategory === 'সব' &&
+                    !searchQuery.trim() ? (
+                      <>
+                        মোট {filteredProducts.length}টি পণ্য প্রদর্শিত হচ্ছে
+                        {isAdminUnlocked &&
+                          products.length > activeCatalogProducts.length && (
+                            <span className="ml-1.5 text-amber-700 dark:text-amber-400 font-medium">
+                              (অ্যাডমিনে মোট {products.length}টি ·{' '}
+                              {products.length - activeCatalogProducts.length}টি বন্ধ ক্যাটাগরিতে)
+                            </span>
+                          )}
+                      </>
+                    ) : (
+                      <>
+                        সক্রিয় {activeCatalogProducts.length}টি পণ্যের মধ্যে{' '}
+                        {filteredProducts.length}টি প্রদর্শিত হচ্ছে
+                      </>
+                    )}
                   </p>
                 ) : (
                   <div className="h-4 w-32 rounded bg-slate-200 dark:bg-slate-800 animate-pulse mt-1" />
@@ -1399,6 +1670,8 @@ export default function App() {
           ads={ads}
           orders={adminOrders}
           onSaveAllChanges={handleSaveAllAdminChanges}
+          onUpsertSingleProduct={handleUpsertSingleProduct}
+          onDeleteSingleProduct={handleDeleteSingleProduct}
           onImportBackup={handleImportBackup}
           onResetDemo={handleResetDemo}
           onLockToHome={handleLockToHome}

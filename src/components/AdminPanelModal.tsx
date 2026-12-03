@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   X,
   Lock,
@@ -37,6 +37,8 @@ import {
   FolderTree,
   FileText,
   ExternalLink,
+  RefreshCw,
+  EyeOff,
 } from 'lucide-react';
 import {
   AdSlotConfig,
@@ -64,12 +66,16 @@ import {
 import { DEFAULT_PAYMENT_LOGOS } from '../data/defaultStore';
 import { AUTHORIZED_ADMIN_EMAILS } from '../firebase';
 import {
+  areProductsEqual,
   cloneDefaultCategoryTree,
   cloneDefaultPolicies,
   deriveEnabledCategoryNames,
   normalizeCategoryTree,
   normalizePaymentMethods,
   normalizePolicies,
+  readCachedProducts,
+  readPendingAdminSync,
+  recoverAllKnownProducts,
 } from '../services/firestoreStore';
 import { PaymentLogo } from './PaymentLogos';
 import { SafeProductImage } from './SafeProductImage';
@@ -88,17 +94,22 @@ interface AdminPanelModalProps {
   delivery: DeliveryConfig;
   ads: { mid_grid: AdSlotConfig; bottom: AdSlotConfig };
   orders: Order[];
-  onSaveAllChanges: (payload: {
-    settings: ShopSettings;
-    categories: string[];
-    categoryTree: CategoryConfig[];
-    policies: PolicyPageConfig[];
-    products: Product[];
-    paymentMethods: PaymentMethodConfig[];
-    delivery: DeliveryConfig;
-    ads: { mid_grid: AdSlotConfig; bottom: AdSlotConfig };
-    orders: Order[];
-  }) => Promise<void>;
+  onSaveAllChanges: (
+    payload: {
+      settings: ShopSettings;
+      categories: string[];
+      categoryTree: CategoryConfig[];
+      policies: PolicyPageConfig[];
+      products: Product[];
+      paymentMethods: PaymentMethodConfig[];
+      delivery: DeliveryConfig;
+      ads: { mid_grid: AdSlotConfig; bottom: AdSlotConfig };
+      orders: Order[];
+    },
+    explicitDeletedProductIds: string[]
+  ) => Promise<void>;
+  onUpsertSingleProduct: (product: Product, sortOrder?: number) => Promise<Product>;
+  onDeleteSingleProduct: (productId: string) => Promise<void>;
   onImportBackup: (payload: StoreBackupPayload) => Promise<void>;
   onResetDemo: () => Promise<StoreBackupPayload>;
   onLockToHome: () => void;
@@ -119,6 +130,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   ads,
   orders,
   onSaveAllChanges,
+  onUpsertSingleProduct,
+  onDeleteSingleProduct,
   onImportBackup,
   onResetDemo,
   onLockToHome,
@@ -147,7 +160,13 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   const [draftOrders, setDraftOrders] = useState<Order[]>(() => orders);
   const [isDirty, setIsDirty] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [isSavingProduct, setIsSavingProduct] = useState(false);
+  const [isRecoveringProducts, setIsRecoveringProducts] = useState(false);
+  const [showHiddenProductsOnly, setShowHiddenProductsOnly] = useState(false);
   const [showUnsavedPrompt, setShowUnsavedPrompt] = useState(false);
+  const [explicitDeletedProductIds, setExplicitDeletedProductIds] = useState<string[]>([]);
+  const explicitDeletedSetRef = useRef<Set<string>>(new Set());
+  const dirtyProductIdsRef = useRef<Set<string>>(new Set());
 
   const [activeTab, setActiveTab] = useState<AdminTab>('general');
 
@@ -160,6 +179,58 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       return [...newIncoming, ...prev];
     });
   }, [orders]);
+
+  // Keep draft config aligned with incoming live Firestore updates when there are no unsaved config edits
+  useEffect(() => {
+    if (isDirty) return;
+    setDraftSettings(settings);
+    setDraftCategoryTree(
+      categoryTree.length > 0 ? categoryTree : cloneDefaultCategoryTree()
+    );
+    setDraftPolicies(normalizePolicies(policies));
+    setDraftPayments(normalizePaymentMethods(paymentMethods));
+    setDraftDelivery(delivery);
+    setDraftAds(ads);
+  }, [isDirty, settings, categoryTree, policies, paymentMethods, delivery, ads]);
+
+  // Safely merge live Firestore products into draftProducts without wiping unsaved edits or re-adding deleted IDs
+  useEffect(() => {
+    setDraftProducts((prev) => {
+      const deletedSet = explicitDeletedSetRef.current;
+      const dirtySet = dirtyProductIdsRef.current;
+      const incomingMap = new Map(products.map((p) => [p.id, p]));
+
+      const merged: Product[] = [];
+      const seen = new Set<string>();
+
+      for (const localP of prev) {
+        if (deletedSet.has(localP.id)) continue;
+        seen.add(localP.id);
+        if (dirtySet.has(localP.id)) {
+          merged.push(localP);
+          continue;
+        }
+        const remoteP = incomingMap.get(localP.id);
+        if (remoteP) {
+          merged.push(remoteP);
+        }
+      }
+
+      for (const remoteP of products) {
+        if (seen.has(remoteP.id) || deletedSet.has(remoteP.id)) continue;
+        merged.push(remoteP);
+      }
+
+      merged.sort((a, b) => (a.sortOrder ?? 9999) - (b.sortOrder ?? 9999));
+      if (
+        merged.length === prev.length &&
+        merged.every((p, idx) => areProductsEqual(p, prev[idx]))
+      ) {
+        return prev;
+      }
+      return merged;
+    });
+  }, [products]);
 
   // Category & Subcategory Management Box State
   const [newCategoryName, setNewCategoryName] = useState('');
@@ -245,23 +316,29 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     if (isSaving) return false;
     setIsSaving(true);
     try {
-      await onSaveAllChanges({
-        settings: draftSettings,
-        categories: deriveEnabledCategoryNames(draftCategoryTree),
-        categoryTree: draftCategoryTree,
-        policies: draftPolicies,
-        products: draftProducts,
-        paymentMethods: draftPayments,
-        delivery: draftDelivery,
-        ads: draftAds,
-        orders: draftOrders,
-      });
+      await onSaveAllChanges(
+        {
+          settings: draftSettings,
+          categories: deriveEnabledCategoryNames(draftCategoryTree),
+          categoryTree: draftCategoryTree,
+          policies: draftPolicies,
+          products: draftProducts,
+          paymentMethods: draftPayments,
+          delivery: draftDelivery,
+          ads: draftAds,
+          orders: draftOrders,
+        },
+        explicitDeletedProductIds
+      );
+      explicitDeletedSetRef.current.clear();
+      setExplicitDeletedProductIds([]);
+      dirtyProductIdsRef.current.clear();
       setIsDirty(false);
       setShowUnsavedPrompt(false);
-      onNotify('তাৎক্ষণিক সেভ সম্পন্ন হয়েছে — ব্যাকগ্রাউন্ডে Firebase-এ সিংক হচ্ছে!');
+      onNotify('সব পরিবর্তন সফলভাবে Firebase-এ সংরক্ষিত হয়েছে!');
       return true;
     } catch {
-      onNotify('সেভ করতে সমস্যা হয়েছে — অনুগ্রহ করে আবার চেষ্টা করুন');
+      onNotify('লোকাল ক্যাশে সেভ আছে, তবে Firebase-এ সিংক করতে সমস্যা হয়েছে — আবার সেভ করুন');
       return false;
     } finally {
       setIsSaving(false);
@@ -352,7 +429,13 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     );
     if (oldName !== nextName) {
       updateProducts(
-        draftProducts.map((p) => (p.category === oldName ? { ...p, category: nextName } : p))
+        draftProducts.map((p) => {
+          if (p.category === oldName) {
+            dirtyProductIdsRef.current.add(p.id);
+            return { ...p, category: nextName };
+          }
+          return p;
+        })
       );
       if (productForm.category === oldName) {
         setProductForm((prev) => ({ ...prev, category: nextName }));
@@ -446,11 +529,13 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     );
     if (oldSubName !== nextSubName) {
       updateProducts(
-        draftProducts.map((p) =>
-          p.category === parent.name && p.subcategory === oldSubName
-            ? { ...p, subcategory: nextSubName }
-            : p
-        )
+        draftProducts.map((p) => {
+          if (p.category === parent.name && p.subcategory === oldSubName) {
+            dirtyProductIdsRef.current.add(p.id);
+            return { ...p, subcategory: nextSubName };
+          }
+          return p;
+        })
       );
       if (productForm.category === parent.name && productForm.subcategory === oldSubName) {
         setProductForm((prev) => ({ ...prev, subcategory: nextSubName }));
@@ -672,8 +757,68 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     setProductForm({ ...productForm, sizes: Array.from(new Set(parsed)) });
   };
 
-  const handleSaveProductForm = (e: React.FormEvent) => {
+  const productVisibilityInfo = useMemo(() => {
+    const catByName = new Map<string, CategoryConfig>();
+    draftCategoryTree.forEach((c) => {
+      if (c.name.trim()) catByName.set(c.name.trim(), c);
+    });
+
+    const statusById = new Map<
+      string,
+      { status: 'visible' | 'main_off' | 'sub_off' | 'main_missing'; reason: string }
+    >();
+    let visibleCount = 0;
+    let hiddenCount = 0;
+
+    draftProducts.forEach((p) => {
+      const mainCat = catByName.get((p.category || '').trim());
+      if (!mainCat) {
+        statusById.set(p.id, {
+          status: 'main_missing',
+          reason: `মূল ক্যাটাগরি "${p.category}" তালিকায় নেই`,
+        });
+        visibleCount += 1;
+        return;
+      }
+      if (!mainCat.enabled) {
+        statusById.set(p.id, {
+          status: 'main_off',
+          reason: `মূল ক্যাটাগরি "${mainCat.name}" OFF — হোমপেজে লুকানো`,
+        });
+        hiddenCount += 1;
+        return;
+      }
+      if (p.subcategory) {
+        const sub = mainCat.subcategories.find(
+          (s) => s.name.trim() === p.subcategory?.trim()
+        );
+        if (sub && !sub.enabled) {
+          statusById.set(p.id, {
+            status: 'sub_off',
+            reason: `সাব-ক্যাটাগরি "${sub.name}" OFF — হোমপেজে লুকানো`,
+          });
+          hiddenCount += 1;
+          return;
+        }
+      }
+      statusById.set(p.id, { status: 'visible', reason: '' });
+      visibleCount += 1;
+    });
+
+    return { statusById, visibleCount, hiddenCount };
+  }, [draftProducts, draftCategoryTree]);
+
+  const displayedAdminProducts = useMemo(() => {
+    if (!showHiddenProductsOnly) return draftProducts;
+    return draftProducts.filter((p) => {
+      const info = productVisibilityInfo.statusById.get(p.id);
+      return info?.status === 'main_off' || info?.status === 'sub_off';
+    });
+  }, [draftProducts, showHiddenProductsOnly, productVisibilityInfo]);
+
+  const handleSaveProductForm = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingProduct) return;
     if (!productForm.name.trim() || productForm.price <= 0) {
       onNotify('পণ্যের নাম ও সঠিক বর্তমান দাম লিখুন');
       return;
@@ -701,28 +846,153 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       variants: cleanVariants,
     };
 
-    if (editingProductId) {
-      const updated = draftProducts.map((p) =>
-        p.id === editingProductId ? { ...preparedProduct, id: editingProductId } : p
+    const isEditing = Boolean(editingProductId);
+    const targetId = editingProductId || `prod-${Date.now()}`;
+    const existingIdx = draftProducts.findIndex((p) => p.id === targetId);
+    const targetSortOrder = isEditing
+      ? draftProducts[existingIdx]?.sortOrder ?? (existingIdx >= 0 ? existingIdx : 0)
+      : draftProducts.reduce((min, p, idx) => Math.min(min, p.sortOrder ?? idx), 0) - 1;
+
+    const candidateProduct: Product = {
+      ...preparedProduct,
+      id: targetId,
+      sortOrder: targetSortOrder,
+      updatedAtMs: Date.now(),
+    };
+
+    explicitDeletedSetRef.current.delete(targetId);
+    setExplicitDeletedProductIds(Array.from(explicitDeletedSetRef.current));
+
+    setDraftProducts((prev) => {
+      if (isEditing) {
+        return prev.map((p) => (p.id === targetId ? candidateProduct : p));
+      }
+      return [candidateProduct, ...prev];
+    });
+
+    setIsSavingProduct(true);
+    try {
+      const savedProduct = await onUpsertSingleProduct(candidateProduct, targetSortOrder);
+      dirtyProductIdsRef.current.delete(targetId);
+      setDraftProducts((prev) =>
+        prev.map((p) => (p.id === savedProduct.id ? savedProduct : p))
       );
-      updateProducts(updated);
-      onNotify('প্রোডাক্ট ড্রাফটে আপডেট হয়েছে — লাইভ করতে "পরিবর্তন সেভ করুন" চাপুন');
-    } else {
-      const newProduct: Product = {
-        ...preparedProduct,
-        id: `prod-${Date.now()}`,
-      };
-      updateProducts([newProduct, ...draftProducts]);
-      onNotify('নতুন প্রোডাক্ট ড্রাফটে যোগ হয়েছে — লাইভ করতে "পরিবর্তন সেভ করুন" চাপুন');
+      onNotify(
+        isEditing
+          ? 'প্রোডাক্ট আপডেট ও সরাসরি Firebase-এ সংরক্ষিত হয়েছে!'
+          : 'নতুন প্রোডাক্ট যোগ ও সরাসরি Firebase-এ সংরক্ষিত হয়েছে!'
+      );
+    } catch {
+      dirtyProductIdsRef.current.add(targetId);
+      setIsDirty(true);
+      onNotify(
+        'প্রোডাক্ট লোকাল ক্যাশে সেভ হয়েছে — নেটওয়ার্ক ঠিক হলে "পরিবর্তন সেভ করুন" চাপুন'
+      );
+    } finally {
+      setIsSavingProduct(false);
+      setShowProductForm(false);
+      setEditingProductId(null);
+      setCustomSizesText('');
     }
-    setShowProductForm(false);
-    setEditingProductId(null);
-    setCustomSizesText('');
   };
 
-  const handleDeleteProduct = (id: string) => {
-    updateProducts(draftProducts.filter((p) => p.id !== id));
-    onNotify('প্রোডাক্ট ড্রাফট থেকে মুছে ফেলা হয়েছে');
+  const handleDeleteProduct = async (id: string) => {
+    explicitDeletedSetRef.current.add(id);
+    setExplicitDeletedProductIds(Array.from(explicitDeletedSetRef.current));
+    dirtyProductIdsRef.current.delete(id);
+    setDraftProducts((prev) => prev.filter((p) => p.id !== id));
+    try {
+      await onDeleteSingleProduct(id);
+      onNotify('প্রোডাক্ট স্থায়ীভাবে মুছে ফেলা হয়েছে');
+    } catch {
+      setIsDirty(true);
+      onNotify('প্রোডাক্ট তালিকা থেকে সরানো হয়েছে — Firebase সিংক করতে "পরিবর্তন সেভ করুন" চাপুন');
+    }
+  };
+
+  const handleRecoverFromCacheAndPending = async () => {
+    if (isRecoveringProducts) return;
+    setIsRecoveringProducts(true);
+    try {
+      const cachedList = readCachedProducts() || [];
+      const pendingUpserts = Object.values(readPendingAdminSync().productUpserts).map(
+        (u) => u.product
+      );
+      const recovered = recoverAllKnownProducts([
+        products,
+        draftProducts,
+        cachedList,
+        pendingUpserts,
+      ]).filter((p) => !explicitDeletedSetRef.current.has(p.id));
+
+      const draftIdSet = new Set(draftProducts.map((p) => p.id));
+      const newlyRecoveredCount = recovered.filter((p) => !draftIdSet.has(p.id)).length;
+      const liveIdSet = new Set(products.map((p) => p.id));
+      const pendingIdSet = new Set(pendingUpserts.map((p) => p.id));
+
+      setDraftProducts(recovered);
+
+      // Sync any item missing from live Firestore or present in pending queue
+      let syncedMissingCount = 0;
+      for (let i = 0; i < recovered.length; i++) {
+        const item = recovered[i];
+        if (!liveIdSet.has(item.id) || pendingIdSet.has(item.id)) {
+          await onUpsertSingleProduct(item, item.sortOrder ?? i);
+          syncedMissingCount += 1;
+        }
+      }
+
+      if (newlyRecoveredCount > 0 || syncedMissingCount > 0) {
+        onNotify(
+          `রিকভারি সম্পন্ন: মোট ${recovered.length}টি প্রোডাক্ট উদ্ধার ও Firebase-এ সিংক হয়েছে!`
+        );
+      } else {
+        onNotify(`সব ${recovered.length}টি প্রোডাক্ট ইতিমধ্যে Firebase-এ সুরক্ষিত আছে`);
+      }
+    } catch {
+      setIsDirty(true);
+      onNotify(
+        'ক্যাশ থেকে প্রোডাক্ট উদ্ধার হয়েছে — সবগুলো Firebase-এ তুলতে "পরিবর্তন সেভ করুন" চাপুন'
+      );
+    } finally {
+      setIsRecoveringProducts(false);
+    }
+  };
+
+  const handleMergeRestoreProductsJson = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      setIsRecoveringProducts(true);
+      try {
+        const parsed = JSON.parse(reader.result as string) as Partial<StoreBackupPayload>;
+        if (!Array.isArray(parsed.products) || parsed.products.length === 0) {
+          onNotify('এই JSON ফাইলে কোনো প্রোডাক্ট পাওয়া যায়নি');
+          return;
+        }
+        const merged = recoverAllKnownProducts([draftProducts, parsed.products]);
+        merged.forEach((p) => explicitDeletedSetRef.current.delete(p.id));
+        setExplicitDeletedProductIds(Array.from(explicitDeletedSetRef.current));
+        setDraftProducts(merged);
+
+        for (let i = 0; i < parsed.products.length; i++) {
+          const item = parsed.products[i];
+          if (item && item.id && item.name) {
+            await onUpsertSingleProduct(item, item.sortOrder ?? i);
+          }
+        }
+        onNotify(
+          `JSON থেকে ${parsed.products.length}টি প্রোডাক্ট মার্জ ও Firebase-এ রিস্টোর হয়েছে (মোট ${merged.length}টি)!`
+        );
+      } catch {
+        onNotify('JSON ফাইল পড়া বা প্রোডাক্ট রিস্টোর করতে সমস্যা হয়েছে');
+      } finally {
+        setIsRecoveringProducts(false);
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
   };
 
   const handlePaymentField = (
@@ -794,11 +1064,14 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
         }
         setIsSaving(true);
         await onImportBackup(parsed);
+        explicitDeletedSetRef.current.clear();
+        setExplicitDeletedProductIds([]);
+        dirtyProductIdsRef.current.clear();
         setDraftSettings(parsed.settings);
         setDraftCategoryTree(normalizeCategoryTree(parsed.categoryTree, parsed.categories));
         setDraftPolicies(normalizePolicies(parsed.policies));
         setPolicyResetCounter((c) => c + 1);
-        setDraftProducts(parsed.products);
+        setDraftProducts(recoverAllKnownProducts([parsed.products, draftProducts]));
         if (parsed.paymentMethods) {
           setDraftPayments(normalizePaymentMethods(parsed.paymentMethods));
         }
@@ -1886,24 +2159,101 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                 </div>
               </div>
 
-              {/* Products Header */}
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                    সব প্রোডাক্ট ({draftProducts.length}টি)
-                  </h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    নতুন পণ্য যোগ, সাইজ নির্ধারণ, মূল্য পরিবর্তন ও বিস্তারিত এডিট করুন
-                  </p>
+              {/* Products Header + Visibility Summary + Backup/Recovery Bar */}
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                        সব প্রোডাক্ট ({draftProducts.length}টি)
+                      </h3>
+                      <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                        · হোমপেজে চালু: {productVisibilityInfo.visibleCount}টি
+                      </span>
+                      {productVisibilityInfo.hiddenCount > 0 && (
+                        <span className="text-xs font-semibold text-amber-700 dark:text-amber-300">
+                          · বন্ধ ক্যাটাগরিতে লুকানো: {productVisibilityInfo.hiddenCount}টি
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      প্রতিটি নতুন বা এডিট করা প্রোডাক্ট আলাদা ডকুমেন্ট হিসেবে সরাসরি Firebase-এ সেভ হয়
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleStartAddProduct}
+                    className="px-4 py-2.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>নতুন প্রোডাক্ট যোগ করুন</span>
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleStartAddProduct}
-                  className="px-4 py-2.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>নতুন প্রোডাক্ট যোগ করুন</span>
-                </button>
+
+                {/* JSON Backup / Restore & Cache Recovery Toolbar */}
+                <div className="bg-white dark:bg-slate-900 p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="text-xs text-slate-600 dark:text-slate-300">
+                    <span className="font-bold text-slate-900 dark:text-white">
+                      JSON ব্যাকআপ / রিস্টোর ও রিকভারি:
+                    </span>{' '}
+                    হঠাৎ ব্রাউজার বা নেটওয়ার্ক বন্ধ হলে এখান থেকে সব পণ্য উদ্ধার করুন
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleExportJson}
+                      className="h-9 px-3 rounded-xl bg-slate-900 dark:bg-teal-600 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>JSON ব্যাকআপ</span>
+                    </button>
+                    <label className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer">
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>JSON রিস্টোর</span>
+                      <input
+                        type="file"
+                        accept="application/json"
+                        className="hidden"
+                        disabled={isRecoveringProducts}
+                        onChange={handleMergeRestoreProductsJson}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      disabled={isRecoveringProducts}
+                      onClick={handleRecoverFromCacheAndPending}
+                      className="h-9 px-3 rounded-xl border border-teal-200 dark:border-teal-800 bg-teal-50 dark:bg-teal-950/60 hover:bg-teal-100 dark:hover:bg-teal-900/60 text-teal-800 dark:text-teal-300 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                    >
+                      {isRecoveringProducts ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      )}
+                      <span>ক্যাশ ও ডকুমেন্ট রিকভারি</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Category OFF Warning Banner */}
+                {productVisibilityInfo.hiddenCount > 0 && (
+                  <div className="bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 p-3.5 rounded-2xl flex flex-wrap items-center justify-between gap-2.5">
+                    <div className="flex items-start gap-2 text-xs text-amber-900 dark:text-amber-200">
+                      <EyeOff className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                      <span>
+                        <strong>{productVisibilityInfo.hiddenCount}টি পণ্যের</strong> মূল ক্যাটাগরি বা সাব-ক্যাটাগরি <strong>OFF</strong> থাকায় সেগুলো হোমপেজে দেখাচ্ছে না (হোমপেজ: {productVisibilityInfo.visibleCount}টি, অ্যাডমিন: {draftProducts.length}টি)।
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowHiddenProductsOnly((v) => !v)}
+                      className="px-3 py-1.5 rounded-lg bg-amber-100 dark:bg-amber-900/80 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-100 text-xs font-bold cursor-pointer"
+                    >
+                      {showHiddenProductsOnly
+                        ? 'সব প্রোডাক্ট দেখুন'
+                        : `লুকানো পণ্য দেখুন (${productVisibilityInfo.hiddenCount})`}
+                    </button>
+                  </div>
+                )}
               </div>
 
               {showProductForm && (
@@ -2294,94 +2644,122 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                     </button>
                     <button
                       type="submit"
-                      className="px-5 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      disabled={isSavingProduct}
+                      className="px-5 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
                     >
-                      <Check className="w-4 h-4" />
-                      <span>{editingProductId ? 'তালিকায় আপডেট করুন' : 'তালিকায় যোগ করুন'}</span>
+                      {isSavingProduct ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Check className="w-4 h-4" />
+                      )}
+                      <span>
+                        {isSavingProduct
+                          ? 'Firebase-এ সেভ হচ্ছে...'
+                          : editingProductId
+                          ? 'আপডেট ও সেভ করুন'
+                          : 'যোগ ও সেভ করুন'}
+                      </span>
                     </button>
                   </div>
                 </form>
               )}
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {draftProducts.map((p) => (
-                  <div
-                    key={p.id}
-                    className="bg-white dark:bg-slate-900 p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 flex items-center gap-3.5"
-                  >
-                    <div className="w-16 h-14 rounded-xl overflow-hidden bg-slate-50 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 shrink-0">
-                      <SafeProductImage
-                        src={p.image}
-                        alt={p.name}
-                        fit="contain"
-                        fallbackIconSize="sm"
-                        imgClassName="p-0.5"
-                      />
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                        {p.category}
-                        {p.subcategory ? ` › ${p.subcategory}` : ''}
-                        {p.label ? ` · ${p.label}` : ''}
-                      </p>
-                      <h4 className="text-sm font-bold text-slate-900 dark:text-white truncate">
-                        {p.name}
-                      </h4>
-                      <div className="flex items-center flex-wrap gap-2 text-xs mt-0.5 tabular-nums">
-                        <span className="font-bold text-teal-800 dark:text-teal-400">
-                          {formatBDT(p.price)}
-                        </span>
-                        {p.oldPrice && p.oldPrice > p.price && (
-                          <span className="line-through text-slate-400 dark:text-slate-500">
-                            {formatBDT(p.oldPrice)}
+                {displayedAdminProducts.map((p) => {
+                  const vis = productVisibilityInfo.statusById.get(p.id);
+                  const isHiddenOnHome =
+                    vis?.status === 'main_off' || vis?.status === 'sub_off';
+                  const hasWarning = isHiddenOnHome || vis?.status === 'main_missing';
+
+                  return (
+                    <div
+                      key={p.id}
+                      className={`p-3.5 rounded-2xl border flex items-center gap-3.5 ${
+                        isHiddenOnHome
+                          ? 'bg-amber-50/50 dark:bg-amber-950/20 border-amber-300 dark:border-amber-800'
+                          : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
+                      }`}
+                    >
+                      <div className="w-16 h-14 rounded-xl overflow-hidden bg-slate-50 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 shrink-0">
+                        <SafeProductImage
+                          src={p.image}
+                          alt={p.name}
+                          fit="contain"
+                          fallbackIconSize="sm"
+                          imgClassName="p-0.5"
+                        />
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          {p.category}
+                          {p.subcategory ? ` › ${p.subcategory}` : ''}
+                          {p.label ? ` · ${p.label}` : ''}
+                        </p>
+                        <h4 className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                          {p.name}
+                        </h4>
+                        <div className="flex items-center flex-wrap gap-2 text-xs mt-0.5 tabular-nums">
+                          <span className="font-bold text-teal-800 dark:text-teal-400">
+                            {formatBDT(p.price)}
                           </span>
-                        )}
-                        <span
-                          className={`text-[10px] font-semibold ${
-                            p.inStock
-                              ? 'text-emerald-700 dark:text-emerald-400'
-                              : 'text-rose-600 dark:text-rose-400'
-                          }`}
+                          {p.oldPrice && p.oldPrice > p.price && (
+                            <span className="line-through text-slate-400 dark:text-slate-500">
+                              {formatBDT(p.oldPrice)}
+                            </span>
+                          )}
+                          <span
+                            className={`text-[10px] font-semibold ${
+                              p.inStock
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-rose-600 dark:text-rose-400'
+                            }`}
+                          >
+                            {p.inStock ? 'স্টক আছে' : 'স্টক শেষ'}
+                          </span>
+                          {hasWarning && vis?.reason && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-800 dark:text-amber-300 bg-amber-100 dark:bg-amber-950/80 border border-amber-300 dark:border-amber-800 px-1.5 py-0.5 rounded">
+                              <EyeOff className="w-3 h-3 shrink-0" />
+                              <span>{vis.reason}</span>
+                            </span>
+                          )}
+                          {isDataUrlTruncated(p.image) && (
+                            <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 px-1.5 py-0.5 rounded">
+                              অসম্পূর্ণ ছবি — পুনরায় আপলোড করুন
+                            </span>
+                          )}
+                          {p.variants && p.variants.length > 1 && (
+                            <span className="text-[10px] font-semibold text-teal-700 dark:text-teal-400">
+                              · {p.variants.length}টি কালার/ডিজাইন
+                            </span>
+                          )}
+                          {p.sizes && p.sizes.length > 0 && (
+                            <span className="text-[10px] font-medium text-slate-600 dark:text-slate-400">
+                              সাইজ: {p.sizes.join(', ')}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleStartEditProduct(p)}
+                          aria-label={`${p.name} এডিট`}
+                          className="w-9 h-9 flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                         >
-                          {p.inStock ? 'স্টক আছে' : 'স্টক শেষ'}
-                        </span>
-                        {isDataUrlTruncated(p.image) && (
-                          <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 px-1.5 py-0.5 rounded">
-                            অসম্পূর্ণ ছবি — পুনরায় আপলোড করুন
-                          </span>
-                        )}
-                        {p.variants && p.variants.length > 1 && (
-                          <span className="text-[10px] font-semibold text-teal-700 dark:text-teal-400">
-                            · {p.variants.length}টি কালার/ডিজাইন
-                          </span>
-                        )}
-                        {p.sizes && p.sizes.length > 0 && (
-                          <span className="text-[10px] font-medium text-slate-600 dark:text-slate-400">
-                            সাইজ: {p.sizes.join(', ')}
-                          </span>
-                        )}
+                          <Pencil className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteProduct(p.id)}
+                          aria-label={`${p.name} ডিলিট`}
+                          className="w-9 h-9 flex items-center justify-center rounded-xl text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/60 cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => handleStartEditProduct(p)}
-                        aria-label={`${p.name} এডিট`}
-                        className="w-9 h-9 flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                      >
-                        <Pencil className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteProduct(p.id)}
-                        aria-label={`${p.name} ডিলিট`}
-                        className="w-9 h-9 flex items-center justify-center rounded-xl text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/60 cursor-pointer"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}

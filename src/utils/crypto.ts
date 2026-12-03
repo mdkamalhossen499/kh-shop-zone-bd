@@ -328,19 +328,20 @@ function renderImageElementToBestDataUrl(
     throw new Error('ছবি প্রসেস করার জন্য ক্যানভাস পাওয়া যায়নি।');
   }
 
-  const dimScales = [1, 0.8, 0.64, 0.5, 0.36];
+  const dimScales = [1, 0.8, 0.64, 0.5, 0.36, 0.26];
   const qualitySteps = [
     Math.min(0.9, Math.max(0.45, initialQuality)),
     0.72,
     0.6,
     0.48,
     0.36,
+    0.28,
   ];
 
   let lastCandidate = '';
 
   for (const scale of dimScales) {
-    const cap = Math.max(180, Math.round(maxDimension * scale));
+    const cap = Math.max(120, Math.round(maxDimension * scale));
     let width = img.naturalWidth || img.width || cap;
     let height = img.naturalHeight || img.height || cap;
 

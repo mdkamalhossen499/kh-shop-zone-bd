@@ -44,6 +44,8 @@ export interface Product {
   inStock: boolean;
   label?: string;
   sizes?: string[];
+  sortOrder?: number;
+  updatedAtMs?: number;
 }
 
 export interface CartItem {
