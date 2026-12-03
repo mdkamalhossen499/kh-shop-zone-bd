@@ -3157,7 +3157,10 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                             <p className="text-slate-600 dark:text-slate-300 tabular-nums">
                               {order.customerPhone}
                             </p>
-                            <p className="text-slate-500 dark:text-slate-400">
+                            <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                              <span className="font-medium text-slate-700 dark:text-slate-200">
+                                ঠিকানা:{' '}
+                              </span>
                               {order.customerAddress}
                             </p>
                           </div>

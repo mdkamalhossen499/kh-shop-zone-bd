@@ -53,6 +53,7 @@ import {
 } from '../services/firestoreStore';
 import { PaymentLogo } from './PaymentLogos';
 import { SafeProductImage } from './SafeProductImage';
+import { BD_DIVISIONS } from '../data/bdLocations';
 
 interface CheckoutModalProps {
   isOpen: boolean;
@@ -117,6 +118,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
+  const [selectedDivision, setSelectedDivision] = useState('');
+  const [selectedDistrict, setSelectedDistrict] = useState('');
+  const [selectedThana, setSelectedThana] = useState('');
   const [customerAddress, setCustomerAddress] = useState('');
   const [deliveryZone, setDeliveryZone] = useState<DeliveryZone>('inside_dhaka');
   const [paymentMode, setPaymentMode] = useState<CheckoutPaymentMode>(availableModes[0]);
@@ -157,6 +161,32 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     setCardExpiry('');
     setCardCvv('');
     setShowCardCvv(false);
+  };
+
+  const districtOptions = useMemo(
+    () => BD_DIVISIONS.find((div) => div.name === selectedDivision)?.districts || [],
+    [selectedDivision]
+  );
+
+  const thanaOptions = useMemo(
+    () => districtOptions.find((dist) => dist.name === selectedDistrict)?.thanas || [],
+    [districtOptions, selectedDistrict]
+  );
+
+  const handleDivisionChange = (nextDivision: string) => {
+    setSelectedDivision(nextDivision);
+    setSelectedDistrict('');
+    setSelectedThana('');
+  };
+
+  const handleDistrictChange = (nextDistrict: string) => {
+    setSelectedDistrict(nextDistrict);
+    setSelectedThana('');
+    if (nextDistrict === 'ঢাকা') {
+      setDeliveryZone('inside_dhaka');
+    } else if (nextDistrict) {
+      setDeliveryZone('outside_dhaka');
+    }
   };
 
   useEffect(() => {
@@ -313,8 +343,20 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       setErrorMsg('দয়া করে একটি সঠিক মোবাইল নম্বর দিন (কমপক্ষে ১০-১১ ডিজিট)।');
       return { valid: false };
     }
+    if (!selectedDivision) {
+      setErrorMsg('দয়া করে আপনার বিভাগ (Division) নির্বাচন করুন।');
+      return { valid: false };
+    }
+    if (!selectedDistrict) {
+      setErrorMsg('দয়া করে আপনার জেলা (District) নির্বাচন করুন।');
+      return { valid: false };
+    }
+    if (!selectedThana) {
+      setErrorMsg('দয়া করে আপনার থানা / উপজেলা নির্বাচন করুন।');
+      return { valid: false };
+    }
     if (customerAddress.trim().length < 3) {
-      setErrorMsg('দয়া করে ডেলিভারির সম্পূর্ণ ঠিকানা লিখুন (কমপক্ষে ৩ অক্ষর)।');
+      setErrorMsg('দয়া করে বাসার ঠিকানা / বিস্তারিত ঠিকানা লিখুন (কমপক্ষে ৩ অক্ষর)।');
       return { valid: false };
     }
 
@@ -426,12 +468,22 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       }
     }
 
+    const fullFormattedAddress = [
+      customerAddress.trim(),
+      selectedThana ? `থানা/উপজেলা: ${selectedThana}` : '',
+      selectedDistrict ? `জেলা: ${selectedDistrict}` : '',
+      selectedDivision ? `বিভাগ: ${selectedDivision}` : '',
+    ]
+      .filter(Boolean)
+      .join(', ')
+      .slice(0, 500);
+
     return {
       id: generateUniqueOrderId(),
       createdAt: new Date().toISOString(),
       customerName: customerName.trim(),
       customerPhone: customerPhone.trim(),
-      customerAddress: customerAddress.trim(),
+      customerAddress: fullFormattedAddress,
       deliveryZone,
       deliveryCharge,
       subtotal,
@@ -620,6 +672,12 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                     </span>
                   </div>
                 )}
+                <div className="flex justify-between gap-3 pt-1 border-t border-slate-200/70 dark:border-slate-700/70">
+                  <span className="text-slate-500 dark:text-slate-400 shrink-0">ডেলিভারি ঠিকানা</span>
+                  <span className="font-medium text-slate-900 dark:text-white text-right leading-snug">
+                    {completedOrder.customerAddress}
+                  </span>
+                </div>
                 <div className="flex justify-between">
                   <span className="text-slate-500 dark:text-slate-400">স্ট্যাটাস</span>
                   <span className="font-semibold text-amber-700 dark:text-amber-400">
@@ -742,24 +800,111 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                     </div>
                   )}
 
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div>
+                      <label
+                        htmlFor="checkout-division"
+                        className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                      >
+                        বিভাগ (Division) *
+                      </label>
+                      <select
+                        id="checkout-division"
+                        value={selectedDivision}
+                        onChange={(e) => handleDivisionChange(e.target.value)}
+                        className="w-full h-11 px-3 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:bg-white dark:focus:bg-slate-800 focus:border-teal-700 focus:outline-none"
+                      >
+                        <option value="">বিভাগ নির্বাচন করুন</option>
+                        {BD_DIVISIONS.map((div) => (
+                          <option key={div.name} value={div.name}>
+                            {div.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="checkout-district"
+                        className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                      >
+                        জেলা (District) *
+                      </label>
+                      <select
+                        id="checkout-district"
+                        value={selectedDistrict}
+                        disabled={!selectedDivision}
+                        onChange={(e) => handleDistrictChange(e.target.value)}
+                        className="w-full h-11 px-3 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:bg-white dark:focus:bg-slate-800 focus:border-teal-700 focus:outline-none disabled:opacity-60 disabled:cursor-not-allowed"
+                      >
+                        <option value="">
+                          {selectedDivision ? 'জেলা নির্বাচন করুন' : 'আগে বিভাগ সিলেক্ট করুন'}
+                        </option>
+                        {districtOptions.map((dist) => (
+                          <option key={dist.name} value={dist.name}>
+                            {dist.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="checkout-thana"
+                        className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                      >
+                        থানা / উপজেলা *
+                      </label>
+                      <select
+                        id="checkout-thana"
+                        value={selectedThana}
+                        disabled={!selectedDistrict}
+                        onChange={(e) => setSelectedThana(e.target.value)}
+                        className="w-full h-11 px-3 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:bg-white dark:focus:bg-slate-800 focus:border-teal-700 focus:outline-none disabled:opacity-60 disabled:cursor-not-allowed"
+                      >
+                        <option value="">
+                          {selectedDistrict ? 'থানা / উপজেলা নির্বাচন করুন' : 'আগে জেলা সিলেক্ট করুন'}
+                        </option>
+                        {thanaOptions.map((thana) => (
+                          <option key={thana} value={thana}>
+                            {thana}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
                   <div>
-                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      সম্পূর্ণ ঠিকানা *
+                    <label
+                      htmlFor="checkout-street-address"
+                      className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                    >
+                      বাসার ঠিকানা / বিস্তারিত ঠিকানা *
                     </label>
                     <textarea
+                      id="checkout-street-address"
                       rows={2}
                       value={customerAddress}
                       onChange={(e) => setCustomerAddress(e.target.value)}
-                      placeholder="বাড়ি নং, রোড নং, এলাকা, থানা ও জেলা লিখুন..."
+                      placeholder="বাড়ি নং, রোড নং, এলাকা/গ্রাম, ফ্ল্যাট নং ও ল্যান্ডমার্ক লিখুন..."
                       className="w-full p-3 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:bg-white dark:focus:bg-slate-800 focus:border-teal-700 focus:outline-none"
                     />
                   </div>
 
                   {/* Delivery Zone Selector */}
                   <div>
-                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                      ডেলিভারি এলাকা নির্বাচন করুন
-                    </label>
+                    <div className="flex flex-wrap items-center justify-between gap-1 mb-1.5">
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                        ডেলিভারি এলাকা নির্বাচন করুন
+                      </label>
+                      {selectedDistrict && (
+                        <span className="text-[11px] font-medium text-teal-700 dark:text-teal-400">
+                          {selectedDistrict === 'ঢাকা'
+                            ? 'ঢাকা জেলা অনুযায়ী সাজেস্টকৃত (পরিবর্তনযোগ্য)'
+                            : `${selectedDistrict} জেলা অনুযায়ী সাজেস্টকৃত (পরিবর্তনযোগ্য)`}
+                        </span>
+                      )}
+                    </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       <button
                         type="button"
