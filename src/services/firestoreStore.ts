@@ -32,12 +32,17 @@ import {
   DEFAULT_CATEGORY_TREE,
   DEFAULT_DELIVERY_CONFIG,
   DEFAULT_ORDERS,
+  DEFAULT_PAYMENT_LOGOS,
   DEFAULT_PAYMENT_METHODS,
   DEFAULT_POLICIES,
   DEFAULT_PRODUCTS,
   DEFAULT_SHOP_SETTINGS,
 } from '../data/defaultStore';
-import { normalizeBDPhone, recompressDataUrlToFit } from '../utils/crypto';
+import {
+  normalizeBDPhone,
+  recompressDataUrlToFit,
+  sanitizeExternalHttpUrl,
+} from '../utils/crypto';
 import { sanitizePolicyHtml } from '../utils/sanitizeHtml';
 
 export interface StoreConfigDoc {
@@ -215,6 +220,61 @@ export function normalizePolicies(rawPolicies: unknown): PolicyPageConfig[] {
   });
 }
 
+export function normalizePaymentMethods(
+  rawMethods: unknown
+): PaymentMethodConfig[] {
+  if (!Array.isArray(rawMethods) || rawMethods.length === 0) {
+    return DEFAULT_PAYMENT_METHODS.map((pm) => ({ ...pm }));
+  }
+
+  const byId = new Map<string, Partial<PaymentMethodConfig>>();
+  rawMethods.forEach((item) => {
+    if (item && typeof item === 'object' && typeof (item as PaymentMethodConfig).id === 'string') {
+      byId.set((item as PaymentMethodConfig).id, item as Partial<PaymentMethodConfig>);
+    }
+  });
+
+  return DEFAULT_PAYMENT_METHODS.map((def) => {
+    const found = byId.get(def.id);
+    if (!found) return { ...def };
+    const cleanLogo =
+      typeof found.logoUrl === 'string' && found.logoUrl.trim()
+        ? found.logoUrl.trim()
+        : DEFAULT_PAYMENT_LOGOS[def.id];
+    const isCard = def.id === 'visa' || def.id === 'mastercard' || Boolean(def.isCard);
+    return {
+      ...def,
+      ...found,
+      id: def.id,
+      isCard,
+      name:
+        typeof found.name === 'string' && found.name.trim()
+          ? found.name.trim().slice(0, 120)
+          : def.name,
+      shortName:
+        typeof found.shortName === 'string' && found.shortName.trim()
+          ? found.shortName.trim().slice(0, 60)
+          : def.shortName,
+      accountNumber:
+        typeof found.accountNumber === 'string'
+          ? found.accountNumber.trim().slice(0, 120)
+          : def.accountNumber,
+      accountType:
+        typeof found.accountType === 'string'
+          ? found.accountType.trim().slice(0, 120)
+          : def.accountType,
+      instructions:
+        typeof found.instructions === 'string'
+          ? found.instructions.trim().slice(0, 800)
+          : def.instructions,
+      enabled: found.enabled !== false,
+      logoUrl: cleanLogo,
+      gatewayUrl: isCard ? sanitizeExternalHttpUrl(found.gatewayUrl) : '',
+      cardDirectFormEnabled: isCard ? found.cardDirectFormEnabled !== false : false,
+    };
+  });
+}
+
 export function readCachedStoreConfig(): StoreConfigDoc | null {
   if (typeof window === 'undefined' || !window.localStorage) return null;
   try {
@@ -231,9 +291,7 @@ export function readCachedStoreConfig(): StoreConfigDoc | null {
       categories: deriveEnabledCategoryNames(categoryTree),
       categoryTree,
       policies,
-      paymentMethods: Array.isArray(parsed.paymentMethods)
-        ? parsed.paymentMethods
-        : DEFAULT_PAYMENT_METHODS,
+      paymentMethods: normalizePaymentMethods(parsed.paymentMethods),
       delivery: { ...DEFAULT_DELIVERY_CONFIG, ...(parsed.delivery || {}) },
       ads: {
         mid_grid: { ...DEFAULT_ADS.mid_grid, ...(parsed.ads?.mid_grid || {}) },
@@ -402,9 +460,7 @@ export async function prefetchPublicStoreConfigViaRest(): Promise<
       categories: deriveEnabledCategoryNames(categoryTree),
       categoryTree,
       policies,
-      paymentMethods: Array.isArray(raw.paymentMethods)
-        ? raw.paymentMethods
-        : DEFAULT_PAYMENT_METHODS,
+      paymentMethods: normalizePaymentMethods(raw.paymentMethods),
       delivery: { ...DEFAULT_DELIVERY_CONFIG, ...(raw.delivery || {}) },
       ads: {
         mid_grid: { ...DEFAULT_ADS.mid_grid, ...(raw.ads?.mid_grid || {}) },
@@ -638,9 +694,7 @@ export function subscribeToPublicStoreConfig(
         categories: deriveEnabledCategoryNames(categoryTree),
         categoryTree,
         policies,
-        paymentMethods: Array.isArray(raw.paymentMethods)
-          ? raw.paymentMethods
-          : DEFAULT_PAYMENT_METHODS,
+        paymentMethods: normalizePaymentMethods(raw.paymentMethods),
         delivery: { ...DEFAULT_DELIVERY_CONFIG, ...(raw.delivery || {}) },
         ads: {
           mid_grid: { ...DEFAULT_ADS.mid_grid, ...(raw.ads?.mid_grid || {}) },
@@ -928,6 +982,17 @@ export async function saveAllAdminChangesToFirestore(
   const cleanCategoryTree = normalizeCategoryTree(payload.categoryTree, payload.categories);
   const derivedEnabledCategories = deriveEnabledCategoryNames(cleanCategoryTree);
   const cleanPolicies = normalizePolicies(payload.policies);
+  const normalizedPayments = normalizePaymentMethods(payload.paymentMethods);
+  const safePaymentMethods = await Promise.all(
+    normalizedPayments.map(async (pm) => ({
+      ...pm,
+      logoUrl: await recompressDataUrlToFit(
+        pm.logoUrl || DEFAULT_PAYMENT_LOGOS[pm.id],
+        60000,
+        240
+      ),
+    }))
+  );
 
   const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
 
@@ -938,7 +1003,7 @@ export async function saveAllAdminChangesToFirestore(
       categories: derivedEnabledCategories.slice(0, 60),
       categoryTree: cleanCategoryTree,
       policies: cleanPolicies,
-      paymentMethods: payload.paymentMethods.slice(0, 10),
+      paymentMethods: safePaymentMethods.slice(0, 10),
       delivery: payload.delivery,
       ads: safeAds,
       updatedAt: serverTimestamp(),

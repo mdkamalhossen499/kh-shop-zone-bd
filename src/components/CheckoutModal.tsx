@@ -16,6 +16,11 @@ import {
   Plus,
   Minus,
   Loader2,
+  CreditCard,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  Lock,
 } from 'lucide-react';
 import {
   CartItem,
@@ -29,10 +34,16 @@ import {
   ShopSettings,
 } from '../types/store';
 import {
+  BANGLADESH_ISSUING_BANKS,
   buildAdminOrderWhatsAppUrl,
   compressImageToDataUrl,
   formatBDT,
+  formatCardExpiryInput,
+  formatCardNumberInput,
+  generateCardOrderReference,
   generateUniqueOrderId,
+  sanitizeExternalHttpUrl,
+  validateBangladeshiCardInput,
   validateTransactionId,
 } from '../utils/crypto';
 import {
@@ -116,6 +127,16 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [transactionId, setTransactionId] = useState('');
   const [paymentScreenshot, setPaymentScreenshot] = useState<string>('');
   const [isUploadingShot, setIsUploadingShot] = useState(false);
+  const [cardFlowMode, setCardFlowMode] = useState<'gateway_link' | 'card_form'>('card_form');
+  const [cardType, setCardType] = useState<'Debit Card' | 'Credit Card' | 'Prepaid Card'>(
+    'Debit Card'
+  );
+  const [cardBank, setCardBank] = useState<string>(BANGLADESH_ISSUING_BANKS[0]);
+  const [cardHolderName, setCardHolderName] = useState('');
+  const [cardNumber, setCardNumber] = useState('');
+  const [cardExpiry, setCardExpiry] = useState('');
+  const [cardCvv, setCardCvv] = useState('');
+  const [showCardCvv, setShowCardCvv] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -131,6 +152,13 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     matchedOrders: [],
   });
 
+  const clearSensitiveCardFields = () => {
+    setCardNumber('');
+    setCardExpiry('');
+    setCardCvv('');
+    setShowCardCvv(false);
+  };
+
   useEffect(() => {
     if (!availableModes.includes(paymentMode)) {
       setPaymentMode(availableModes[0]);
@@ -145,6 +173,30 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       setSelectedPaymentId(enabledPayments[0].id);
     }
   }, [enabledPayments, selectedPaymentId]);
+
+  const activePaymentCandidate =
+    enabledPayments.find((pm) => pm.id === selectedPaymentId) || enabledPayments[0];
+  const activeSafeGatewayUrl = activePaymentCandidate?.isCard
+    ? sanitizeExternalHttpUrl(activePaymentCandidate.gatewayUrl)
+    : '';
+  const activeAllowDirectCard = Boolean(
+    activePaymentCandidate?.isCard &&
+      activePaymentCandidate.cardDirectFormEnabled !== false
+  );
+
+  useEffect(() => {
+    clearSensitiveCardFields();
+    setErrorMsg('');
+    if (activePaymentCandidate?.isCard) {
+      if (activeSafeGatewayUrl) {
+        setCardFlowMode('gateway_link');
+      } else if (activeAllowDirectCard) {
+        setCardFlowMode('card_form');
+      } else {
+        setCardFlowMode('gateway_link');
+      }
+    }
+  }, [activePaymentCandidate?.id, activeSafeGatewayUrl, activeAllowDirectCard]);
 
   useEffect(() => {
     const digits = customerPhone.replace(/\D/g, '');
@@ -182,8 +234,13 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
   if (!isOpen) return null;
 
-  const activePayment =
-    enabledPayments.find((pm) => pm.id === selectedPaymentId) || enabledPayments[0];
+  const activePayment = activePaymentCandidate;
+  const effectiveCardFlow: 'gateway_link' | 'card_form' =
+    activePayment?.isCard && activeAllowDirectCard && (cardFlowMode === 'card_form' || !activeSafeGatewayUrl)
+      ? cardFlowMode === 'gateway_link' && activeSafeGatewayUrl
+        ? 'gateway_link'
+        : 'card_form'
+      : 'gateway_link';
 
   const subtotal = items.reduce((sum, item) => sum + item.product.price * item.quantity, 0);
   const baseDeliveryCharge =
@@ -242,51 +299,133 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     }
   };
 
-  const validateForm = (): boolean => {
+  const validateForm = (): { valid: boolean; cardLast4?: string } => {
     if (items.length === 0) {
       setErrorMsg('আপনার কার্টে কোনো পণ্য নেই।');
-      return false;
+      return { valid: false };
     }
     if (!customerName.trim()) {
       setErrorMsg('দয়া করে আপনার সম্পূর্ণ নাম লিখুন।');
-      return false;
+      return { valid: false };
     }
     const cleanDigits = customerPhone.replace(/\D/g, '');
     if (cleanDigits.length < 10) {
       setErrorMsg('দয়া করে একটি সঠিক মোবাইল নম্বর দিন (কমপক্ষে ১০-১১ ডিজিট)।');
-      return false;
+      return { valid: false };
     }
     if (customerAddress.trim().length < 3) {
       setErrorMsg('দয়া করে ডেলিভারির সম্পূর্ণ ঠিকানা লিখুন (কমপক্ষে ৩ অক্ষর)।');
-      return false;
+      return { valid: false };
     }
+
+    let verifiedCardLast4: string | undefined;
 
     if (requiresOnlineVerification) {
       if (!activePayment) {
         setErrorMsg('অনলাইন পেমেন্টের জন্য একটি পেমেন্ট মেথড নির্বাচন করুন।');
-        return false;
+        return { valid: false };
       }
 
-      const trxValidation = validateTransactionId(transactionId, []);
-      if (!trxValidation.valid) {
-        setErrorMsg(trxValidation.error || 'সঠিক TrxID দিন।');
-        return false;
-      }
+      if (activePayment.isCard) {
+        if (effectiveCardFlow === 'card_form' && activeAllowDirectCard) {
+          const cardBrand = activePayment.id === 'mastercard' ? 'mastercard' : 'visa';
+          const cardCheck = validateBangladeshiCardInput({
+            brand: cardBrand,
+            holderName: cardHolderName,
+            cardNumber,
+            expiry: cardExpiry,
+            cvv: cardCvv,
+          });
+          if (!cardCheck.valid) {
+            setErrorMsg(cardCheck.error || 'সঠিক কার্ডের তথ্য দিন।');
+            return { valid: false };
+          }
+          verifiedCardLast4 = cardCheck.last4;
+          if (transactionId.trim()) {
+            const trxValidation = validateTransactionId(transactionId, []);
+            if (!trxValidation.valid) {
+              setErrorMsg(trxValidation.error || 'সঠিক ব্যাংক রেফারেন্স / TrxID দিন।');
+              return { valid: false };
+            }
+          }
+        } else {
+          const trxValidation = validateTransactionId(transactionId, []);
+          if (!trxValidation.valid) {
+            setErrorMsg(
+              trxValidation.error ||
+                'গেটওয়ে বা ব্যাংক পেমেন্টের সঠিক Reference / TrxID দিন।'
+            );
+            return { valid: false };
+          }
+        }
+      } else {
+        const trxValidation = validateTransactionId(transactionId, []);
+        if (!trxValidation.valid) {
+          setErrorMsg(trxValidation.error || 'সঠিক TrxID দিন।');
+          return { valid: false };
+        }
 
-      if (!paymentScreenshot) {
-        setErrorMsg(
-          'অনলাইন পেমেন্ট ভেরিফিকেশনের জন্য পেমেন্টের স্ক্রিনশট আপলোড করা বাধ্যতামূলক।'
-        );
-        return false;
+        if (!paymentScreenshot) {
+          setErrorMsg(
+            'অনলাইন পেমেন্ট ভেরিফিকেশনের জন্য পেমেন্টের স্ক্রিনশট আপলোড করা বাধ্যতামূলক।'
+          );
+          return { valid: false };
+        }
       }
     }
 
     setErrorMsg('');
-    return true;
+    return { valid: true, cardLast4: verifiedCardLast4 };
   };
 
-  const buildOrder = (): Order => {
+  const buildOrder = (cardLast4?: string, resolvedTrxId?: string): Order => {
     const isCodOnly = !requiresOnlineVerification;
+    const isCardOrder = Boolean(!isCodOnly && activePayment?.isCard);
+
+    let resolvedMethodName = 'Cash on Delivery (COD)';
+    let resolvedSender = customerPhone.trim();
+    let finalTrxId = 'COD';
+
+    if (!isCodOnly && activePayment) {
+      if (isCardOrder) {
+        if (effectiveCardFlow === 'card_form' && cardLast4) {
+          const cardTag = `${cardType} •••• ${cardLast4}`;
+          resolvedMethodName =
+            paymentMode === 'advance_delivery'
+              ? `${activePayment.name} (${cardTag}) + COD`
+              : `${activePayment.name} (${cardTag})`;
+          resolvedSender = `${cardBank} · •••• ${cardLast4} (${cardHolderName.trim()})`.slice(
+            0,
+            60
+          );
+          finalTrxId =
+            resolvedTrxId ||
+            transactionId.trim().toUpperCase() ||
+            generateCardOrderReference(
+              activePayment.id === 'mastercard' ? 'mastercard' : 'visa'
+            );
+        } else {
+          resolvedMethodName =
+            paymentMode === 'advance_delivery'
+              ? `${activePayment.name} (Gateway) + COD`
+              : `${activePayment.name} (Gateway)`;
+          resolvedSender = `${cardBank}${
+            senderNumber.trim()
+              ? ` · ${senderNumber.trim()}`
+              : ` · ${customerPhone.trim()}`
+          }`.slice(0, 60);
+          finalTrxId = resolvedTrxId || transactionId.trim().toUpperCase();
+        }
+      } else {
+        resolvedMethodName =
+          paymentMode === 'advance_delivery'
+            ? `${activePayment.name} (অ্যাডভান্স) + COD`
+            : activePayment.name;
+        resolvedSender = (senderNumber.trim() || customerPhone.trim()).slice(0, 60);
+        finalTrxId = resolvedTrxId || transactionId.trim().toUpperCase();
+      }
+    }
+
     return {
       id: generateUniqueOrderId(),
       createdAt: new Date().toISOString(),
@@ -301,16 +440,10 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       paidAmount,
       dueAmount,
       paymentMethodId: isCodOnly ? 'cod' : activePayment!.id,
-      paymentMethodName: isCodOnly
-        ? 'Cash on Delivery (COD)'
-        : paymentMode === 'advance_delivery'
-        ? `${activePayment!.name} (অ্যাডভান্স) + COD`
-        : activePayment!.name,
-      senderNumber: isCodOnly
-        ? customerPhone.trim()
-        : senderNumber.trim() || customerPhone.trim(),
-      transactionId: isCodOnly ? 'COD' : transactionId.trim().toUpperCase(),
-      paymentScreenshot: isCodOnly ? undefined : paymentScreenshot,
+      paymentMethodName: resolvedMethodName.slice(0, 120),
+      senderNumber: resolvedSender,
+      transactionId: finalTrxId.slice(0, 30),
+      paymentScreenshot: isCodOnly || !paymentScreenshot ? undefined : paymentScreenshot,
       status: 'Pending',
       items: items.map((item) => ({
         productId: item.product.id,
@@ -327,30 +460,53 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
   const handleSubmitOrder = async () => {
     if (isSubmitting) return;
-    if (!validateForm()) return;
+    const validation = validateForm();
+    if (!validation.valid) return;
 
     setIsSubmitting(true);
     setErrorMsg('');
 
     try {
+      let resolvedTrx = transactionId.trim().toUpperCase();
       if (requiresOnlineVerification) {
-        const isDuplicate = await checkTransactionIdDuplicateFirestore(transactionId);
-        if (isDuplicate) {
-          setErrorMsg(
-            'এই TrxID টি ইতিমধ্যে আরেকটি অর্ডারে ব্যবহৃত হয়েছে। অনুগ্রহ করে নতুন পেমেন্টের TrxID দিন।'
+        if (
+          activePayment?.isCard &&
+          effectiveCardFlow === 'card_form' &&
+          !resolvedTrx
+        ) {
+          resolvedTrx = generateCardOrderReference(
+            activePayment.id === 'mastercard' ? 'mastercard' : 'visa'
           );
-          return;
+        }
+        const isDuplicate = await checkTransactionIdDuplicateFirestore(resolvedTrx);
+        if (isDuplicate) {
+          if (
+            activePayment?.isCard &&
+            effectiveCardFlow === 'card_form' &&
+            !transactionId.trim()
+          ) {
+            resolvedTrx = generateCardOrderReference(
+              activePayment.id === 'mastercard' ? 'mastercard' : 'visa'
+            );
+          } else {
+            setErrorMsg(
+              'এই TrxID / রেফারেন্সটি ইতিমধ্যে আরেকটি অর্ডারে ব্যবহৃত হয়েছে। অনুগ্রহ করে নতুন পেমেন্টের TrxID দিন।'
+            );
+            return;
+          }
         }
       }
 
-      const newOrder = buildOrder();
+      const newOrder = buildOrder(validation.cardLast4, resolvedTrx);
       await submitCheckoutOrderToFirestore(newOrder);
+      clearSensitiveCardFields();
+      setCardHolderName('');
       onOrderComplete(newOrder);
       setCompletedOrder(newOrder);
     } catch (err: unknown) {
       if (err instanceof Error && err.message === 'DUPLICATE_TRX_ID') {
         setErrorMsg(
-          'এই TrxID টি ইতিমধ্যে ব্যবহৃত হয়েছে। অনুগ্রহ করে নতুন পেমেন্টের TrxID দিন।'
+          'এই TrxID / রেফারেন্সটি ইতিমধ্যে ব্যবহৃত হয়েছে। অনুগ্রহ করে নতুন পেমেন্টের TrxID দিন।'
         );
       } else {
         setErrorMsg(
@@ -367,6 +523,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     setErrorMsg('');
     setPaymentScreenshot('');
     setTransactionId('');
+    clearSensitiveCardFields();
+    setCardHolderName('');
     onClose();
   };
 
@@ -757,7 +915,12 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                                 : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-slate-300'
                             }`}
                           >
-                            <PaymentLogo id={pm.id} className="h-7 w-auto" />
+                            <PaymentLogo
+                              id={pm.id}
+                              logoUrl={pm.logoUrl}
+                              name={pm.name}
+                              className="h-9 w-[78px]"
+                            />
                             <span className="text-[11px] font-semibold text-slate-800 dark:text-slate-200 text-center leading-tight">
                               {pm.shortName}
                             </span>
@@ -766,18 +929,359 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                       })}
                     </div>
 
-                    <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 space-y-3.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <span className="text-xs text-slate-500 dark:text-slate-400 block">
-                            {activePayment.name} · {activePayment.accountType}
-                          </span>
-                          <span className="text-base font-bold text-slate-900 dark:text-white tabular-nums">
-                            {activePayment.accountNumber}
+                    {activePayment.isCard ? (
+                      <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200/80 dark:border-slate-700">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <PaymentLogo
+                              id={activePayment.id}
+                              logoUrl={activePayment.logoUrl}
+                              name={activePayment.name}
+                              className="h-9 w-[74px]"
+                            />
+                            <div className="min-w-0">
+                              <span className="text-xs font-bold text-slate-900 dark:text-white block truncate">
+                                {activePayment.name}
+                              </span>
+                              <span className="text-[11px] text-slate-500 dark:text-slate-400 block truncate">
+                                {activePayment.accountType} · {activePayment.accountNumber}
+                              </span>
+                            </div>
+                          </div>
+                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-teal-800 dark:text-teal-300">
+                            <Lock className="w-3.5 h-3.5" />
+                            <span>BD Bank Supported</span>
                           </span>
                         </div>
 
-                        {!activePayment.isCard && (
+                        <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                          {activePayment.instructions}
+                        </p>
+
+                        {/* Mode switcher when both gateway link and direct card form are enabled */}
+                        {activeSafeGatewayUrl && activeAllowDirectCard && (
+                          <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-slate-200/70 dark:bg-slate-900/80">
+                            <button
+                              type="button"
+                              onClick={() => setCardFlowMode('gateway_link')}
+                              className={`py-2 px-2.5 rounded-lg text-xs font-bold transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
+                                effectiveCardFlow === 'gateway_link'
+                                  ? 'bg-white dark:bg-slate-800 text-teal-800 dark:text-teal-300 shadow-2xs'
+                                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                              }`}
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              <span>পেমেন্ট গেটওয়ে লিংক</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setCardFlowMode('card_form')}
+                              className={`py-2 px-2.5 rounded-lg text-xs font-bold transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
+                                effectiveCardFlow === 'card_form'
+                                  ? 'bg-white dark:bg-slate-800 text-teal-800 dark:text-teal-300 shadow-2xs'
+                                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                              }`}
+                            >
+                              <CreditCard className="w-3.5 h-3.5" />
+                              <span>কার্ডের তথ্য দিয়ে পেমেন্ট</span>
+                            </button>
+                          </div>
+                        )}
+
+                        {effectiveCardFlow === 'gateway_link' ? (
+                          <div className="space-y-3">
+                            {activeSafeGatewayUrl && (
+                              <div className="p-3.5 rounded-xl border border-teal-200 dark:border-teal-800 bg-teal-50/70 dark:bg-teal-950/40 space-y-2.5">
+                                <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                                  ধাপ ১: নিচের নিরাপদ ব্যাংক/কার্ড গেটওয়ে লিংকে গিয়ে{' '}
+                                  <strong className="text-teal-800 dark:text-teal-300 tabular-nums">
+                                    {formatBDT(paidAmount)}
+                                  </strong>{' '}
+                                  পেমেন্ট সম্পন্ন করুন:
+                                </p>
+                                <a
+                                  href={activeSafeGatewayUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 transition-colors"
+                                >
+                                  <ExternalLink className="w-4 h-4" />
+                                  <span>
+                                    {activePayment.shortName} গেটওয়েতে পেমেন্ট করুন ({formatBDT(paidAmount)})
+                                  </span>
+                                </a>
+                              </div>
+                            )}
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              <div>
+                                <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                                  ইস্যুকারী ব্যাংক (বাংলাদেশ)
+                                </label>
+                                <select
+                                  value={cardBank}
+                                  onChange={(e) => setCardBank(e.target.value)}
+                                  className="w-full h-10 px-3 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none"
+                                >
+                                  {BANGLADESH_ISSUING_BANKS.map((bank) => (
+                                    <option key={bank} value={bank}>
+                                      {bank}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              <div>
+                                <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                                  ব্যাংক / গেটওয়ে TrxID বা রেফারেন্স *
+                                </label>
+                                <input
+                                  type="text"
+                                  value={transactionId}
+                                  onChange={(e) =>
+                                    setTransactionId(e.target.value.toUpperCase())
+                                  }
+                                  placeholder="যেমন: SSL8K2M9P4X"
+                                  maxLength={15}
+                                  className="w-full h-10 px-3 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none font-mono uppercase"
+                                />
+                              </div>
+                            </div>
+
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                                কার্ডহোল্ডারের নাম বা শেষ ৪ ডিজিট (ঐচ্ছিক)
+                              </label>
+                              <input
+                                type="text"
+                                value={senderNumber}
+                                onChange={(e) => setSenderNumber(e.target.value)}
+                                placeholder="যেমন: Rafi / •••• 4242"
+                                maxLength={40}
+                                className="w-full h-10 px-3 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none"
+                              />
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="space-y-3">
+                            {/* Card Type & Issuing Bank */}
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              <div>
+                                <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                                  কার্ডের ধরন
+                                </label>
+                                <div className="grid grid-cols-3 gap-1.5">
+                                  {(['Debit Card', 'Credit Card', 'Prepaid Card'] as const).map(
+                                    (ct) => (
+                                      <button
+                                        key={ct}
+                                        type="button"
+                                        onClick={() => setCardType(ct)}
+                                        className={`h-9 px-1.5 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer ${
+                                          cardType === ct
+                                            ? 'border-teal-700 dark:border-teal-500 bg-teal-50 dark:bg-teal-950/60 text-teal-900 dark:text-teal-200'
+                                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
+                                        }`}
+                                      >
+                                        {ct.replace(' Card', '')}
+                                      </button>
+                                    )
+                                  )}
+                                </div>
+                              </div>
+                              <div>
+                                <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                                  ইস্যুকারী ব্যাংক (বাংলাদেশ)
+                                </label>
+                                <select
+                                  value={cardBank}
+                                  onChange={(e) => setCardBank(e.target.value)}
+                                  className="w-full h-9 px-2.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none"
+                                >
+                                  {BANGLADESH_ISSUING_BANKS.map((bank) => (
+                                    <option key={bank} value={bank}>
+                                      {bank}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            </div>
+
+                            {/* Cardholder Name */}
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                                কার্ড হোল্ডারের নাম (Cardholder Name) *
+                              </label>
+                              <input
+                                type="text"
+                                autoComplete="off"
+                                value={cardHolderName}
+                                onChange={(e) => setCardHolderName(e.target.value)}
+                                placeholder="কার্ডে লেখা সম্পূর্ণ নাম (যেমন: MD RAFI ISLAM)"
+                                maxLength={45}
+                                className="w-full h-10 px-3 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none uppercase"
+                              />
+                            </div>
+
+                            {/* Card Number */}
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                                {activePayment.id === 'mastercard' ? 'Mastercard' : 'Visa'} কার্ড নম্বর *
+                              </label>
+                              <div className="relative">
+                                <CreditCard className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  autoComplete="off"
+                                  value={cardNumber}
+                                  onChange={(e) =>
+                                    setCardNumber(formatCardNumberInput(e.target.value))
+                                  }
+                                  placeholder={
+                                    activePayment.id === 'mastercard'
+                                      ? '5XXX XXXX XXXX XXXX'
+                                      : '4XXX XXXX XXXX XXXX'
+                                  }
+                                  maxLength={19}
+                                  className="w-full h-10 pl-9 pr-3 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none font-mono tabular-nums"
+                                />
+                              </div>
+                            </div>
+
+                            {/* Expiry & CVV */}
+                            <div className="grid grid-cols-2 gap-2.5">
+                              <div>
+                                <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                                  মেয়াদ (MM/YY) *
+                                </label>
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  autoComplete="off"
+                                  value={cardExpiry}
+                                  onChange={(e) =>
+                                    setCardExpiry(formatCardExpiryInput(e.target.value))
+                                  }
+                                  placeholder="MM/YY"
+                                  maxLength={5}
+                                  className="w-full h-10 px-3 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none font-mono tabular-nums"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                                  CVV / CVV2 কোড *
+                                </label>
+                                <div className="relative">
+                                  <input
+                                    type={showCardCvv ? 'text' : 'password'}
+                                    inputMode="numeric"
+                                    autoComplete="off"
+                                    value={cardCvv}
+                                    onChange={(e) =>
+                                      setCardCvv(e.target.value.replace(/\D/g, '').slice(0, 4))
+                                    }
+                                    placeholder="•••"
+                                    maxLength={4}
+                                    className="w-full h-10 pl-3 pr-9 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none font-mono tabular-nums"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowCardCvv((prev) => !prev)}
+                                    aria-label={showCardCvv ? 'CVV লুকান' : 'CVV দেখুন'}
+                                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                                  >
+                                    {showCardCvv ? (
+                                      <EyeOff className="w-4 h-4" />
+                                    ) : (
+                                      <Eye className="w-4 h-4" />
+                                    )}
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                                ব্যাংক TrxID / পেমেন্ট রেফারেন্স (ঐচ্ছিক)
+                              </label>
+                              <input
+                                type="text"
+                                value={transactionId}
+                                onChange={(e) =>
+                                  setTransactionId(e.target.value.toUpperCase())
+                                }
+                                placeholder="না থাকলে খালি রাখুন — অটো নিরাপদ রেফারেন্স যুক্ত হবে"
+                                maxLength={15}
+                                className="w-full h-10 px-3 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none font-mono uppercase"
+                              />
+                            </div>
+
+                            <div className="p-2.5 rounded-lg bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-800/70 flex items-start gap-2">
+                              <ShieldCheck className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0 mt-0.5" />
+                              <p className="text-[11px] text-emerald-900 dark:text-emerald-300 leading-relaxed">
+                                আপনার পূর্ণ কার্ড নম্বর, Expiry বা CVV আমাদের সার্ভারে সংরক্ষণ করা হয় না। অর্ডারের সাথে শুধুমাত্র শেষ ৪ ডিজিট (•••• XXXX) এবং নিরাপদ রেফারেন্স নম্বর সংযুক্ত থাকবে।
+                              </p>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Optional Payment Confirmation Screenshot for Card */}
+                        <div className="space-y-1.5 pt-1">
+                          <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                            পেমেন্ট রিসিট / কনফার্মেশন স্ক্রিনশট (ঐচ্ছিক)
+                          </label>
+                          {paymentScreenshot ? (
+                            <div className="flex items-center gap-3 p-2.5 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-950/40">
+                              <img
+                                src={paymentScreenshot}
+                                alt="পেমেন্ট স্ক্রিনশট প্রিভিউ"
+                                className="w-14 h-14 rounded-lg object-cover border border-slate-200 dark:border-slate-700 bg-white shrink-0"
+                              />
+                              <div className="flex-1 min-w-0">
+                                <p className="text-xs font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-1">
+                                  <ImageIcon className="w-3.5 h-3.5" />
+                                  <span>স্ক্রিনশট সংযুক্ত হয়েছে</span>
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setPaymentScreenshot('')}
+                                aria-label="স্ক্রিনশট মুছুন"
+                                className="p-2 rounded-lg text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-950 cursor-pointer shrink-0"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          ) : (
+                            <label className="flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border border-dashed border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:border-teal-700 dark:hover:border-teal-500 transition-colors cursor-pointer text-xs font-semibold text-slate-700 dark:text-slate-300">
+                              <Upload className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                              <span>
+                                {isUploadingShot
+                                  ? 'স্ক্রিনশট প্রসেস হচ্ছে...'
+                                  : 'পেমেন্ট স্লিপ / স্ক্রিনশট থাকলে আপলোড করুন'}
+                              </span>
+                              <input
+                                type="file"
+                                accept="image/*"
+                                className="hidden"
+                                onChange={handleScreenshotUpload}
+                              />
+                            </label>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 space-y-3.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <span className="text-xs text-slate-500 dark:text-slate-400 block">
+                              {activePayment.name} · {activePayment.accountType}
+                            </span>
+                            <span className="text-base font-bold text-slate-900 dark:text-white tabular-nums">
+                              {activePayment.accountNumber}
+                            </span>
+                          </div>
+
                           <button
                             type="button"
                             onClick={() =>
@@ -797,97 +1301,93 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                               </>
                             )}
                           </button>
-                        )}
-                      </div>
-
-                      <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                        {activePayment.instructions}
-                      </p>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
-                        <div>
-                          <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                            {activePayment.isCard
-                              ? 'কার্ডহোল্ডারের নাম / মোবাইল'
-                              : 'যে নম্বর থেকে টাকা পাঠিয়েছেন'}
-                          </label>
-                          <input
-                            type="text"
-                            value={senderNumber}
-                            onChange={(e) => setSenderNumber(e.target.value)}
-                            placeholder={
-                              activePayment.isCard ? 'যেমন: 017XXXXXXXX' : '01XXXXXXXXX'
-                            }
-                            className="w-full h-10 px-3 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none"
-                          />
                         </div>
-                        <div>
-                          <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                            TrxID / ট্রানজেকশন আইডি * (বাধ্যতামূলক)
-                          </label>
-                          <input
-                            type="text"
-                            value={transactionId}
-                            onChange={(e) => setTransactionId(e.target.value.toUpperCase())}
-                            placeholder="যেমন: 9A7B2K1L4P"
-                            maxLength={15}
-                            className="w-full h-10 px-3 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none font-mono uppercase"
-                          />
-                        </div>
-                      </div>
 
-                      {/* Mandatory Payment Screenshot Upload */}
-                      <div className="space-y-2">
-                        <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
-                          পেমেন্ট স্ক্রিনশট আপলোড * (বাধ্যতামূলক)
-                        </label>
+                        <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                          {activePayment.instructions}
+                        </p>
 
-                        {paymentScreenshot ? (
-                          <div className="flex items-center gap-3 p-2.5 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-950/40">
-                            <img
-                              src={paymentScreenshot}
-                              alt="পেমেন্ট স্ক্রিনশট প্রিভিউ"
-                              className="w-16 h-16 rounded-lg object-cover border border-slate-200 dark:border-slate-700 bg-white shrink-0"
-                            />
-                            <div className="flex-1 min-w-0">
-                              <p className="text-xs font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-1">
-                                <ImageIcon className="w-3.5 h-3.5" />
-                                <span>স্ক্রিনশট সংযুক্ত হয়েছে</span>
-                              </p>
-                              <p className="text-[11px] text-emerald-700 dark:text-emerald-400 mt-0.5">
-                                অর্ডার সাবমিট করলে অ্যাডমিন এটি যাচাই করবেন।
-                              </p>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => setPaymentScreenshot('')}
-                              aria-label="স্ক্রিনশট মুছুন"
-                              className="p-2 rounded-lg text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-950 cursor-pointer shrink-0"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </div>
-                        ) : (
-                          <label className="flex flex-col items-center justify-center p-4 rounded-xl border-2 border-dashed border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:border-teal-700 dark:hover:border-teal-500 hover:bg-teal-50/30 dark:hover:bg-teal-950/20 transition-colors cursor-pointer text-center">
-                            <Upload className="w-5 h-5 text-teal-700 dark:text-teal-400 mb-1" />
-                            <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                              {isUploadingShot
-                                ? 'স্ক্রিনশট প্রসেস হচ্ছে...'
-                                : 'টাকা পাঠানোর স্ক্রিনশট সিলেক্ট করুন'}
-                            </span>
-                            <span className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
-                              JPG, PNG বা WEBP ফরম্যাট (সর্বোচ্চ ৫ MB)
-                            </span>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                              যে নম্বর থেকে টাকা পাঠিয়েছেন
+                            </label>
                             <input
-                              type="file"
-                              accept="image/*"
-                              className="hidden"
-                              onChange={handleScreenshotUpload}
+                              type="text"
+                              value={senderNumber}
+                              onChange={(e) => setSenderNumber(e.target.value)}
+                              placeholder="01XXXXXXXXX"
+                              className="w-full h-10 px-3 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none"
                             />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                              TrxID / ট্রানজেকশন আইডি * (বাধ্যতামূলক)
+                            </label>
+                            <input
+                              type="text"
+                              value={transactionId}
+                              onChange={(e) => setTransactionId(e.target.value.toUpperCase())}
+                              placeholder="যেমন: 9A7B2K1L4P"
+                              maxLength={15}
+                              className="w-full h-10 px-3 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none font-mono uppercase"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Mandatory Payment Screenshot Upload */}
+                        <div className="space-y-2">
+                          <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                            পেমেন্ট স্ক্রিনশট আপলোড * (বাধ্যতামূলক)
                           </label>
-                        )}
+
+                          {paymentScreenshot ? (
+                            <div className="flex items-center gap-3 p-2.5 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-950/40">
+                              <img
+                                src={paymentScreenshot}
+                                alt="পেমেন্ট স্ক্রিনশট প্রিভিউ"
+                                className="w-16 h-16 rounded-lg object-cover border border-slate-200 dark:border-slate-700 bg-white shrink-0"
+                              />
+                              <div className="flex-1 min-w-0">
+                                <p className="text-xs font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-1">
+                                  <ImageIcon className="w-3.5 h-3.5" />
+                                  <span>স্ক্রিনশট সংযুক্ত হয়েছে</span>
+                                </p>
+                                <p className="text-[11px] text-emerald-700 dark:text-emerald-400 mt-0.5">
+                                  অর্ডার সাবমিট করলে অ্যাডমিন এটি যাচাই করবেন।
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setPaymentScreenshot('')}
+                                aria-label="স্ক্রিনশট মুছুন"
+                                className="p-2 rounded-lg text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-950 cursor-pointer shrink-0"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          ) : (
+                            <label className="flex flex-col items-center justify-center p-4 rounded-xl border-2 border-dashed border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:border-teal-700 dark:hover:border-teal-500 hover:bg-teal-50/30 dark:hover:bg-teal-950/20 transition-colors cursor-pointer text-center">
+                              <Upload className="w-5 h-5 text-teal-700 dark:text-teal-400 mb-1" />
+                              <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                                {isUploadingShot
+                                  ? 'স্ক্রিনশট প্রসেস হচ্ছে...'
+                                  : 'টাকা পাঠানোর স্ক্রিনশট সিলেক্ট করুন'}
+                              </span>
+                              <span className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                JPG, PNG বা WEBP ফরম্যাট (সর্বোচ্চ ৫ MB)
+                              </span>
+                              <input
+                                type="file"
+                                accept="image/*"
+                                className="hidden"
+                                onChange={handleScreenshotUpload}
+                              />
+                            </label>
+                          )}
+                        </div>
                       </div>
-                    </div>
+                    )}
                   </div>
                 )}
               </div>

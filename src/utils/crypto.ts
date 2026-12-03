@@ -126,6 +126,150 @@ export function validateTransactionId(
   return { valid: true };
 }
 
+export function sanitizeExternalHttpUrl(rawUrl?: string): string {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.href.slice(0, 350);
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+export const BANGLADESH_ISSUING_BANKS: string[] = [
+  'BRAC Bank',
+  'Dutch-Bangla Bank (DBBL)',
+  'The City Bank',
+  'Eastern Bank (EBL)',
+  'Islami Bank Bangladesh',
+  'Prime Bank',
+  'Pubali Bank',
+  'Standard Chartered Bangladesh',
+  'Mutual Trust Bank (MTB)',
+  'Bank Asia',
+  'Trust Bank',
+  'United Commercial Bank (UCB)',
+  'Southeast Bank',
+  'অন্যান্য বাংলাদেশি ব্যাংক',
+];
+
+export function formatCardNumberInput(raw: string): string {
+  const digits = raw.replace(/\D/g, '').slice(0, 16);
+  return digits.replace(/(\d{4})(?=\d)/g, '$1 ');
+}
+
+export function formatCardExpiryInput(raw: string): string {
+  const digits = raw.replace(/\D/g, '').slice(0, 4);
+  if (digits.length <= 2) return digits;
+  return `${digits.slice(0, 2)}/${digits.slice(2)}`;
+}
+
+function passesLuhnCheck(digits: string): boolean {
+  let sum = 0;
+  let shouldDouble = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let digit = Number(digits[i]);
+    if (Number.isNaN(digit)) return false;
+    if (shouldDouble) {
+      digit *= 2;
+      if (digit > 9) digit -= 9;
+    }
+    sum += digit;
+    shouldDouble = !shouldDouble;
+  }
+  return sum % 10 === 0;
+}
+
+function isMastercardPrefix(digits: string): boolean {
+  const two = Number(digits.slice(0, 2));
+  const four = Number(digits.slice(0, 4));
+  return (two >= 51 && two <= 55) || (four >= 2221 && four <= 2720);
+}
+
+export function validateBangladeshiCardInput(input: {
+  brand: 'visa' | 'mastercard';
+  holderName: string;
+  cardNumber: string;
+  expiry: string;
+  cvv: string;
+}): { valid: boolean; error?: string; last4?: string } {
+  const holder = input.holderName.trim();
+  if (holder.length < 2) {
+    return { valid: false, error: 'কার্ড হোল্ডারের সম্পূর্ণ নাম লিখুন।' };
+  }
+
+  const digits = input.cardNumber.replace(/\D/g, '');
+  if (input.brand === 'visa') {
+    if (digits.length !== 16 && digits.length !== 13) {
+      return { valid: false, error: 'সঠিক Visa কার্ড নম্বর দিন (১৩ বা ১৬ ডিজিট)।' };
+    }
+    if (!digits.startsWith('4')) {
+      return { valid: false, error: 'Visa কার্ড নম্বর সাধারণত 4 দিয়ে শুরু হয়। সঠিক Visa কার্ড নম্বর দিন।' };
+    }
+  } else {
+    if (digits.length !== 16) {
+      return { valid: false, error: 'সঠিক ১৬ ডিজিটের Mastercard নম্বর দিন।' };
+    }
+    if (!isMastercardPrefix(digits)) {
+      return {
+        valid: false,
+        error: 'Mastercard নম্বর সাধারণত 51-55 অথবা 2221-2720 দিয়ে শুরু হয়।',
+      };
+    }
+  }
+
+  if (!passesLuhnCheck(digits)) {
+    return {
+      valid: false,
+      error: 'কার্ড নম্বরটি সঠিক নয়। অনুগ্রহ করে কার্ড নম্বর পুনরায় যাচাই করুন।',
+    };
+  }
+
+  const expiryClean = input.expiry.trim();
+  const expMatch = /^(0[1-9]|1[0-2])\/(\d{2})$/.exec(expiryClean);
+  if (!expMatch) {
+    return { valid: false, error: 'কার্ডের মেয়াদ MM/YY ফরম্যাটে দিন (যেমন: 08/29)।' };
+  }
+
+  const expMonth = Number(expMatch[1]);
+  const expYear = 2000 + Number(expMatch[2]);
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth() + 1;
+  if (expYear < currentYear || (expYear === currentYear && expMonth < currentMonth)) {
+    return { valid: false, error: 'এই কার্ডটির মেয়াদ (Expiry) শেষ হয়ে গেছে। অনুগ্রহ করে সচল কার্ড ব্যবহার করুন।' };
+  }
+
+  const cvvDigits = input.cvv.replace(/\D/g, '');
+  if (cvvDigits.length < 3 || cvvDigits.length > 4) {
+    return { valid: false, error: 'কার্ডের পেছনের ৩ ডিজিটের CVV / CVV2 কোড দিন।' };
+  }
+
+  return { valid: true, last4: digits.slice(-4) };
+}
+
+export function generateCardOrderReference(brand: 'visa' | 'mastercard'): string {
+  const prefix = brand === 'visa' ? 'VS' : 'MC';
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let suffix = '';
+  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+    const bytes = new Uint8Array(8);
+    window.crypto.getRandomValues(bytes);
+    for (let i = 0; i < 8; i++) {
+      suffix += chars[bytes[i] % chars.length];
+    }
+  } else {
+    suffix =
+      Date.now().toString(36).toUpperCase().slice(-4) +
+      Math.random().toString(36).substring(2, 6).toUpperCase();
+  }
+  return `${prefix}${suffix}`.slice(0, 12);
+}
+
 export function getCustomerParcelStats(
   rawPhone: string,
   orders: Order[]

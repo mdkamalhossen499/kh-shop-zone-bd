@@ -1,18 +1,23 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { PaymentMethodId } from '../types/store';
+import { DEFAULT_PAYMENT_LOGOS } from '../data/defaultStore';
 
 interface PaymentLogoProps {
   id: PaymentMethodId;
+  logoUrl?: string;
+  name?: string;
   className?: string;
 }
 
-export const PaymentLogo: React.FC<PaymentLogoProps> = ({ id, className = 'h-8 w-auto' }) => {
+const FallbackPaymentSvg: React.FC<{ id: PaymentMethodId; className?: string }> = ({
+  id,
+  className = 'h-full w-full',
+}) => {
   switch (id) {
     case 'bkash':
       return (
         <svg viewBox="0 0 110 36" className={className} aria-label="bKash logo" role="img">
           <rect width="110" height="36" rx="8" fill="#E2136E" />
-          {/* Stylized origami bird emblem */}
           <path d="M16 9L28 15L21 21L16 9Z" fill="#FFFFFF" />
           <path d="M21 21L28 15L32 23L19 27L21 21Z" fill="#FFD1E6" />
           <path d="M12 18L19 16L21 21L15 26L12 18Z" fill="#FFFFFF" opacity="0.88" />
@@ -34,7 +39,6 @@ export const PaymentLogo: React.FC<PaymentLogoProps> = ({ id, className = 'h-8 w
       return (
         <svg viewBox="0 0 110 36" className={className} aria-label="Nagad logo" role="img">
           <rect width="110" height="36" rx="8" fill="#F7941D" />
-          {/* Stylized flame/circle emblem */}
           <circle cx="21" cy="18" r="9.5" fill="#ED1C24" />
           <path
             d="M21 10.5C23.8 13.5 25 16 25 18.5C25 21 23.2 23 21 23C18.8 23 17 21 17 18.5C17 16.4 18.4 14.2 21 10.5Z"
@@ -58,7 +62,6 @@ export const PaymentLogo: React.FC<PaymentLogoProps> = ({ id, className = 'h-8 w
       return (
         <svg viewBox="0 0 110 36" className={className} aria-label="Rocket logo" role="img">
           <rect width="110" height="36" rx="8" fill="#8C3494" />
-          {/* Stylized DBBL Rocket emblem */}
           <circle cx="21" cy="18" r="9" fill="#FFFFFF" opacity="0.18" />
           <path
             d="M24.5 11.5C21.5 12 18.2 14.5 16.5 18L20 21.5C23.5 19.8 26 16.5 26.5 13.5L24.5 11.5Z"
@@ -83,7 +86,6 @@ export const PaymentLogo: React.FC<PaymentLogoProps> = ({ id, className = 'h-8 w
       return (
         <svg viewBox="0 0 118 36" className={className} aria-label="Bangladesh Visa Card logo" role="img">
           <rect width="118" height="36" rx="8" fill="#1434CB" />
-          {/* Subtle BD green/red accent strip */}
           <rect x="6" y="7" width="14" height="10" rx="2" fill="#006A4E" />
           <circle cx="12.5" cy="12" r="3" fill="#F42A41" />
           <text
@@ -133,6 +135,41 @@ export const PaymentLogo: React.FC<PaymentLogoProps> = ({ id, className = 'h-8 w
         </svg>
       );
   }
+};
+
+export const PaymentLogo: React.FC<PaymentLogoProps> = ({
+  id,
+  logoUrl,
+  name,
+  className = 'h-9 w-[74px]',
+}) => {
+  const resolvedSrc = (logoUrl && logoUrl.trim()) || DEFAULT_PAYMENT_LOGOS[id];
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [resolvedSrc]);
+
+  if (imgFailed || !resolvedSrc) {
+    return <FallbackPaymentSvg id={id} className={className} />;
+  }
+
+  return (
+    <span
+      title={name || id}
+      className={`inline-flex items-center justify-center rounded-lg bg-white border border-slate-200/90 dark:border-slate-700 px-2 py-1 shadow-2xs overflow-hidden shrink-0 ${className}`}
+    >
+      <img
+        src={resolvedSrc}
+        alt={name || id}
+        referrerPolicy="no-referrer"
+        loading="eager"
+        decoding="async"
+        onError={() => setImgFailed(true)}
+        className="w-full h-full object-contain"
+      />
+    </span>
+  );
 };
 
 export const StoreEmblem: React.FC<{ className?: string }> = ({ className = 'w-9 h-9' }) => (

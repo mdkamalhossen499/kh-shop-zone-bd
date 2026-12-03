@@ -1141,9 +1141,15 @@ export default function App() {
               <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
                 নিরাপদ পেমেন্ট মাধ্যমসমূহ:
               </span>
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
                 {enabledPayments.map((pm) => (
-                  <PaymentLogo key={pm.id} id={pm.id} className="h-7 w-auto" />
+                  <PaymentLogo
+                    key={pm.id}
+                    id={pm.id}
+                    logoUrl={pm.logoUrl}
+                    name={pm.name}
+                    className="h-9 sm:h-10 w-[74px] sm:w-[82px]"
+                  />
                 ))}
               </div>
             </div>

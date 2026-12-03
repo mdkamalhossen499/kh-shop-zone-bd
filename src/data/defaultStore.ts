@@ -293,12 +293,21 @@ export const DEFAULT_PRODUCTS: Product[] = [
   },
 ];
 
+export const DEFAULT_PAYMENT_LOGOS: Record<PaymentMethodConfig['id'], string> = {
+  bkash: '/assets/aistudio/image_search_1796307963012_c5fbc9f1.png',
+  nagad: '/assets/aistudio/image_search_1796307986102_8c80058a.png',
+  rocket: '/assets/aistudio/image_search_1796308007594_49dec00e.png',
+  visa: '/assets/aistudio/image_search_1796308054033_c4ead2cf.png',
+  mastercard: '/assets/aistudio/image_search_1796308038186_c93413bd.jpg',
+};
+
 export const DEFAULT_PAYMENT_METHODS: PaymentMethodConfig[] = [
   {
     id: 'bkash',
     name: 'bKash (বিকাশ)',
     shortName: 'bKash',
     enabled: true,
+    logoUrl: DEFAULT_PAYMENT_LOGOS.bkash,
     accountNumber: '01700-000001',
     accountType: 'Personal (Send Money)',
     instructions:
@@ -310,6 +319,7 @@ export const DEFAULT_PAYMENT_METHODS: PaymentMethodConfig[] = [
     name: 'Nagad (নগদ)',
     shortName: 'Nagad',
     enabled: true,
+    logoUrl: DEFAULT_PAYMENT_LOGOS.nagad,
     accountNumber: '01700-000002',
     accountType: 'Personal (Send Money)',
     instructions:
@@ -321,6 +331,7 @@ export const DEFAULT_PAYMENT_METHODS: PaymentMethodConfig[] = [
     name: 'Rocket (রকেট)',
     shortName: 'Rocket',
     enabled: true,
+    logoUrl: DEFAULT_PAYMENT_LOGOS.rocket,
     accountNumber: '01700-000003-9',
     accountType: 'Personal (Send Money)',
     instructions:
@@ -332,22 +343,28 @@ export const DEFAULT_PAYMENT_METHODS: PaymentMethodConfig[] = [
     name: 'Bangladesh Visa Card',
     shortName: 'Visa Card',
     enabled: true,
-    accountNumber: 'SSL / Bank Card Gateway (Visa BD)',
-    accountType: 'Debit / Credit Card',
+    logoUrl: DEFAULT_PAYMENT_LOGOS.visa,
+    accountNumber: 'সকল বাংলাদেশি ব্যাংক Visa কার্ড',
+    accountType: 'Debit / Credit / Prepaid Card (BD)',
     instructions:
-      'বাংলাদেশের যেকোনো ব্যাংকের Visa ডেবিট বা ক্রেডিট কার্ডে পেমেন্ট করে ব্যাংক রেফারেন্স/TrxID ও পেমেন্ট কনফার্মেশন স্ক্রিনশট আপলোড করুন।',
+      'বাংলাদেশের যেকোনো ব্যাংকের Visa ডেবিট, ক্রেডিট বা প্রিপেইড কার্ড দিয়ে নিরাপদে পেমেন্ট করুন। ই-কমার্স/অনলাইন পেমেন্ট চালু আছে কিনা নিশ্চিত হয়ে তথ্য দিন অথবা গেটওয়ে লিংকে পেমেন্ট করে রেফারেন্স দিন।',
     isCard: true,
+    gatewayUrl: '',
+    cardDirectFormEnabled: true,
   },
   {
     id: 'mastercard',
-    name: 'Mastercard',
+    name: 'Bangladesh Mastercard',
     shortName: 'Mastercard',
     enabled: true,
-    accountNumber: 'Mastercard SecurePay BD',
-    accountType: 'Debit / Credit Card',
+    logoUrl: DEFAULT_PAYMENT_LOGOS.mastercard,
+    accountNumber: 'সকল বাংলাদেশি ব্যাংক Mastercard',
+    accountType: 'Debit / Credit / Prepaid Card (BD)',
     instructions:
-      'বাংলাদেশের যেকোনো ব্যাংকের Mastercard দিয়ে পেমেন্ট করে ট্রানজেকশন রেফারেন্স/TrxID ও পেমেন্ট স্ক্রিনশট আপলোড করুন।',
+      'বাংলাদেশের যেকোনো ব্যাংকের Mastercard ডেবিট, ক্রেডিট বা প্রিপেইড কার্ড দিয়ে নিরাপদে পেমেন্ট করুন। নিরাপদ কার্ড ফর্ম পূরণ করুন অথবা ব্যাংক গেটওয়ে লিংকে পেমেন্ট করে রেফারেন্স/TrxID দিন।',
     isCard: true,
+    gatewayUrl: '',
+    cardDirectFormEnabled: true,
   },
 ];
 

@@ -36,6 +36,7 @@ import {
   ChevronRight,
   FolderTree,
   FileText,
+  ExternalLink,
 } from 'lucide-react';
 import {
   AdSlotConfig,
@@ -58,13 +59,16 @@ import {
   formatBDT,
   getCustomerParcelStats,
   isDataUrlTruncated,
+  sanitizeExternalHttpUrl,
 } from '../utils/crypto';
+import { DEFAULT_PAYMENT_LOGOS } from '../data/defaultStore';
 import { AUTHORIZED_ADMIN_EMAILS } from '../firebase';
 import {
   cloneDefaultCategoryTree,
   cloneDefaultPolicies,
   deriveEnabledCategoryNames,
   normalizeCategoryTree,
+  normalizePaymentMethods,
   normalizePolicies,
 } from '../services/firestoreStore';
 import { PaymentLogo } from './PaymentLogos';
@@ -133,7 +137,9 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   const [activePolicyEditId, setActivePolicyEditId] = useState<PolicyPageId>('privacy');
   const [policyResetCounter, setPolicyResetCounter] = useState(0);
   const [draftProducts, setDraftProducts] = useState<Product[]>(() => products);
-  const [draftPayments, setDraftPayments] = useState<PaymentMethodConfig[]>(() => paymentMethods);
+  const [draftPayments, setDraftPayments] = useState<PaymentMethodConfig[]>(() =>
+    normalizePaymentMethods(paymentMethods)
+  );
   const [draftDelivery, setDraftDelivery] = useState<DeliveryConfig>(() => delivery);
   const [draftAds, setDraftAds] = useState<{ mid_grid: AdSlotConfig; bottom: AdSlotConfig }>(
     () => ads
@@ -793,7 +799,9 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
         setDraftPolicies(normalizePolicies(parsed.policies));
         setPolicyResetCounter((c) => c + 1);
         setDraftProducts(parsed.products);
-        if (parsed.paymentMethods) setDraftPayments(parsed.paymentMethods);
+        if (parsed.paymentMethods) {
+          setDraftPayments(normalizePaymentMethods(parsed.paymentMethods));
+        }
         if (parsed.delivery) setDraftDelivery(parsed.delivery);
         if (parsed.ads) setDraftAds(parsed.ads);
         if (parsed.orders) setDraftOrders(parsed.orders);
@@ -2645,32 +2653,123 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
 
               {/* Online Payment Methods */}
               <div className="space-y-3">
-                <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                  অনলাইন পেমেন্ট মেথড ম্যানেজার (bKash, Nagad, Rocket, Visa, Mastercard)
-                </h3>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                    অনলাইন পেমেন্ট মেথড ম্যানেজার (bKash, Nagad, Rocket, Visa, Mastercard)
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    প্রতিটি পেমেন্ট মেথডের নাম/লেবেল এডিট, অরিজিনাল বা কাস্টম লোগো ছবি পরিবর্তন এবং On/Off নিয়ন্ত্রণ করুন।
+                  </p>
+                </div>
                 {draftPayments.map((pm) => (
                   <div
                     key={pm.id}
-                    className="bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-3"
+                    className="bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-3.5"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex items-center gap-3">
-                        <PaymentLogo id={pm.id} className="h-8 w-auto" />
-                        <span className="text-sm font-bold text-slate-900 dark:text-white">
-                          {pm.name}
-                        </span>
+                      <div className="flex items-center gap-3 min-w-0">
+                        <PaymentLogo
+                          id={pm.id}
+                          logoUrl={pm.logoUrl}
+                          name={pm.name}
+                          className="h-10 w-[84px]"
+                        />
+                        <div className="min-w-0">
+                          <span className="text-sm font-bold text-slate-900 dark:text-white block truncate">
+                            {pm.name}
+                          </span>
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                            লেবেল: {pm.shortName}
+                          </span>
+                        </div>
                       </div>
                       <button
                         type="button"
+                        role="switch"
+                        aria-checked={pm.enabled}
                         onClick={() => handlePaymentField(pm.id, { enabled: !pm.enabled })}
                         className={`px-3.5 py-1.5 rounded-xl text-xs font-bold cursor-pointer transition-colors ${
                           pm.enabled
-                            ? 'bg-emerald-600 text-white'
+                            ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
                             : 'bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200'
                         }`}
                       >
-                        {pm.enabled ? 'চালু আছে' : 'বন্ধ আছে'}
+                        {pm.enabled ? 'চালু (On)' : 'বন্ধ (Off)'}
                       </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                          পেমেন্ট মেথডের নাম (Full Name)
+                        </label>
+                        <input
+                          type="text"
+                          value={pm.name}
+                          onChange={(e) =>
+                            handlePaymentField(pm.id, { name: e.target.value })
+                          }
+                          className="w-full h-10 px-3 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                          সংক্ষিপ্ত লেবেল (Short Label)
+                        </label>
+                        <input
+                          type="text"
+                          value={pm.shortName}
+                          onChange={(e) =>
+                            handlePaymentField(pm.id, { shortName: e.target.value })
+                          }
+                          className="w-full h-10 px-3 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        পেমেন্ট লোগো ছবি (URL অথবা আপলোড করুন)
+                      </label>
+                      <div className="flex flex-wrap gap-2">
+                        <input
+                          type="text"
+                          value={pm.logoUrl || ''}
+                          onChange={(e) =>
+                            handlePaymentField(pm.id, { logoUrl: e.target.value })
+                          }
+                          placeholder={DEFAULT_PAYMENT_LOGOS[pm.id]}
+                          className="flex-1 min-w-[200px] h-10 px-3 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none"
+                        />
+                        <label className="h-10 px-3.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0">
+                          <ImagePlus className="w-3.5 h-3.5" />
+                          <span>লোগো আপলোড</span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            className="hidden"
+                            onChange={(e) =>
+                              handleImageUpload(
+                                e,
+                                (dataUrl) => handlePaymentField(pm.id, { logoUrl: dataUrl }),
+                                { maxDimension: 240, quality: 0.85, maxDataUrlLength: 60000 }
+                              )
+                            }
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handlePaymentField(pm.id, {
+                              logoUrl: DEFAULT_PAYMENT_LOGOS[pm.id],
+                            })
+                          }
+                          className="h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>অরিজিনাল লোগো</span>
+                        </button>
+                      </div>
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -2715,6 +2814,62 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                         className="w-full p-2.5 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none"
                       />
                     </div>
+
+                    {pm.isCard && (
+                      <div className="p-3.5 rounded-xl border border-teal-200/80 dark:border-teal-800/70 bg-teal-50/50 dark:bg-teal-950/30 space-y-3">
+                        <div className="flex items-center gap-2">
+                          <ExternalLink className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0" />
+                          <p className="text-xs font-bold text-slate-900 dark:text-white">
+                            বাংলাদেশ {pm.shortName} গেটওয়ে ও কার্ড পেমেন্ট অপশন
+                          </p>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                            পেমেন্ট গেটওয়ে / ব্যাংক পেমেন্ট লিংক (Gateway URL - ঐচ্ছিক)
+                          </label>
+                          <input
+                            type="url"
+                            value={pm.gatewayUrl || ''}
+                            onChange={(e) =>
+                              handlePaymentField(pm.id, { gatewayUrl: e.target.value })
+                            }
+                            placeholder="https://securepay.sslcommerz.com/... বা আপনার পেমেন্ট লিংক"
+                            className="w-full h-10 px-3 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:border-teal-700 focus:outline-none"
+                          />
+                          {Boolean(pm.gatewayUrl?.trim()) &&
+                            !sanitizeExternalHttpUrl(pm.gatewayUrl) && (
+                              <p className="text-[11px] font-semibold text-rose-600 dark:text-rose-400 mt-1">
+                                শুধুমাত্র বৈধ https:// বা http:// লিংক ব্যবহার করুন।
+                              </p>
+                            )}
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                            লিংক দেওয়া থাকলে চেকআউটে কাস্টমার সরাসরি গেটওয়েতে গিয়ে পেমেন্ট করে TrxID/রেফারেন্স দিতে পারবে। খালি রাখলে চেকআউটে বাংলাদেশের Visa/Mastercard কার্ড ফর্ম দেখাবে।
+                          </p>
+                        </div>
+
+                        <label className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 flex items-center justify-between gap-3 cursor-pointer">
+                          <div>
+                            <p className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                              চেকআউটে সরাসরি কার্ড ফর্ম চালু রাখুন
+                            </p>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                              কার্ড হোল্ডারের নাম, কার্ড নম্বর, MM/YY ও CVV ফর্ম দেখাবে (পূর্ণ কার্ড ডেটা সার্ভারে সেভ হবে না)
+                            </p>
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={pm.cardDirectFormEnabled !== false}
+                            onChange={(e) =>
+                              handlePaymentField(pm.id, {
+                                cardDirectFormEnabled: e.target.checked,
+                              })
+                            }
+                            className="w-4 h-4 accent-teal-700 shrink-0"
+                          />
+                        </label>
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -2832,7 +2987,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                         setDraftPolicies(normalizePolicies(reset.policies));
                         setPolicyResetCounter((c) => c + 1);
                         setDraftProducts(reset.products);
-                        setDraftPayments(reset.paymentMethods);
+                        setDraftPayments(normalizePaymentMethods(reset.paymentMethods));
                         setDraftDelivery(reset.delivery);
                         setDraftAds(reset.ads);
                         setDraftOrders(reset.orders);
@@ -3012,10 +3167,16 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                               {order.paymentMethodName}
                             </p>
                             <p className="text-slate-600 dark:text-slate-300">
-                              নম্বর: {order.senderNumber}
+                              {order.paymentMethodId === 'visa' || order.paymentMethodId === 'mastercard'
+                                ? 'ব্যাংক/কার্ড:'
+                                : 'নম্বর:'}{' '}
+                              {order.senderNumber}
                             </p>
                             <p className="font-mono text-teal-800 dark:text-teal-400 font-semibold">
-                              TrxID: {order.transactionId}
+                              {order.paymentMethodId === 'visa' || order.paymentMethodId === 'mastercard'
+                                ? 'রেফারেন্স / TrxID:'
+                                : 'TrxID:'}{' '}
+                              {order.transactionId}
                             </p>
                             <p className="text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
                               অগ্রিম: {formatBDT(order.paidAmount ?? order.total)} · বাকি (COD):{' '}

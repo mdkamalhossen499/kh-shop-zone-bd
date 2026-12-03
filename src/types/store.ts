@@ -60,10 +60,13 @@ export interface PaymentMethodConfig {
   name: string;
   shortName: string;
   enabled: boolean;
+  logoUrl?: string;
   accountNumber: string;
   accountType: string;
   instructions: string;
   isCard?: boolean;
+  gatewayUrl?: string;
+  cardDirectFormEnabled?: boolean;
 }
 
 export interface AdSlotConfig {
