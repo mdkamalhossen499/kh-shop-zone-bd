@@ -3,6 +3,8 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
+  getDocsFromServer,
   onSnapshot,
   query,
   runTransaction,
@@ -1159,6 +1161,87 @@ export async function prefetchProductsViaRest(): Promise<Product[] | null> {
   }
 }
 
+export async function fetchStoreConfigFromServerSdk(): Promise<
+  (StoreConfigDoc & { existsInDb: boolean; fromCache: boolean }) | null
+> {
+  try {
+    const snap = await getDocFromServer(doc(db, 'storeConfig', 'main'));
+    if (!snap.exists()) {
+      const defaultTree = cloneDefaultCategoryTree();
+      return {
+        existsInDb: false,
+        fromCache: false,
+        updatedAtMs: 0,
+        settings: DEFAULT_SHOP_SETTINGS,
+        categories: DEFAULT_CATEGORIES,
+        categoryTree: defaultTree,
+        policies: cloneDefaultPolicies(),
+        paymentMethods: DEFAULT_PAYMENT_METHODS,
+        delivery: DEFAULT_DELIVERY_CONFIG,
+        ads: DEFAULT_ADS,
+      };
+    }
+    const raw = snap.data() as Partial<StoreConfigDoc> & { updatedAt?: unknown };
+    const categoryTree = normalizeCategoryTree(raw.categoryTree, raw.categories);
+    const policies = normalizePolicies(raw.policies);
+    return {
+      existsInDb: true,
+      fromCache: false,
+      updatedAtMs: extractUpdatedAtMs(raw.updatedAt),
+      settings: mergeSettingsWithDefaults(raw.settings),
+      categories: deriveEnabledCategoryNames(categoryTree),
+      categoryTree,
+      policies,
+      paymentMethods: normalizePaymentMethods(raw.paymentMethods),
+      delivery: { ...DEFAULT_DELIVERY_CONFIG, ...(raw.delivery || {}) },
+      ads: {
+        mid_grid: { ...DEFAULT_ADS.mid_grid, ...(raw.ads?.mid_grid || {}) },
+        bottom: { ...DEFAULT_ADS.bottom, ...(raw.ads?.bottom || {}) },
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchProductsFromServerSdk(): Promise<Product[] | null> {
+  try {
+    const productsQuery = query(collection(db, 'products'), where('price', '>=', 0));
+    const snap = await getDocsFromServer(productsQuery);
+    const items: Product[] = [];
+    snap.forEach((docSnap) => {
+      const d = docSnap.data() as Product & { sortOrder?: number; updatedAt?: unknown };
+      if (!d.name) return;
+      const rawCover = (d.image || '').trim();
+      const variants = normalizeProductVariants(d.variants, rawCover);
+      const coverImage = rawCover || variants[0]?.image || '';
+      items.push({
+        id: d.id || docSnap.id,
+        name: d.name,
+        category: d.category || 'অন্যান্য',
+        subcategory:
+          typeof d.subcategory === 'string' && d.subcategory.trim()
+            ? d.subcategory.trim()
+            : undefined,
+        price: Number(d.price) || 0,
+        oldPrice: typeof d.oldPrice === 'number' ? d.oldPrice : undefined,
+        image: coverImage,
+        variants,
+        description: d.description || '',
+        inStock: d.inStock !== false,
+        label: d.label,
+        sizes: Array.isArray(d.sizes) ? d.sizes : [],
+        sortOrder: typeof d.sortOrder === 'number' ? d.sortOrder : 999,
+        updatedAtMs: extractUpdatedAtMs(d.updatedAt),
+      });
+    });
+    items.sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
+    return items;
+  } catch {
+    return null;
+  }
+}
+
 export async function hashNormalizedPhone(rawPhone: string): Promise<string> {
   const normalized = normalizeBDPhone(rawPhone) || 'empty';
   const input = `kh_phone_v1:${normalized}`;
@@ -1591,26 +1674,39 @@ async function compressProductImagesForSave(p: Product): Promise<Product> {
   const targetDim = 640;
 
   const compressedCache = new Map<string, string>();
-  const compressOnce = async (src: string): Promise<string> => {
+  const compressOnce = async (src: string, allowDropBrokenExtra: boolean): Promise<string> => {
     if (!src) return '';
     if (compressedCache.has(src)) return compressedCache.get(src) as string;
-    const out = await recompressDataUrlToFit(src, perImageBudget, targetDim);
-    compressedCache.set(src, out);
-    return out;
+    try {
+      const out = await recompressDataUrlToFit(src, perImageBudget, targetDim);
+      compressedCache.set(src, out);
+      return out;
+    } catch (err) {
+      if (allowDropBrokenExtra) {
+        compressedCache.set(src, '');
+        return '';
+      }
+      if (src.length <= 595000) {
+        compressedCache.set(src, src);
+        return src;
+      }
+      throw err;
+    }
   };
 
-  const compressedVariants = await Promise.all(
-    expandedVariants.map(async (v) => ({
+  const compressedCover = await compressOnce(rawCoverCandidate, false);
+  const compressedVariantsRaw = await Promise.all(
+    expandedVariants.map(async (v, idx) => ({
       ...v,
-      image: await compressOnce(v.image),
+      image: await compressOnce(v.image, idx > 0 && Boolean(compressedCover)),
     }))
   );
-  const rawCover = (p.image || '').trim() || compressedVariants[0]?.image || '';
-  const compressedCover = await compressOnce(rawCover);
+  const compressedVariants = compressedVariantsRaw.filter((v) => v.image.trim().length > 0);
+  const finalCover = compressedCover || compressedVariants[0]?.image || '';
 
   return {
     ...p,
-    image: compressedCover,
+    image: finalCover,
     variants: compressedVariants,
   };
 }

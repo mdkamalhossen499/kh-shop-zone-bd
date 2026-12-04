@@ -90,6 +90,8 @@ interface AdminPanelModalProps {
   categoryTree: CategoryConfig[];
   policies: PolicyPageConfig[];
   products: Product[];
+  initialCachedProducts?: Product[];
+  serverSyncedProductIds?: string[] | null;
   paymentMethods: PaymentMethodConfig[];
   delivery: DeliveryConfig;
   ads: { mid_grid: AdSlotConfig; bottom: AdSlotConfig };
@@ -125,6 +127,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   categoryTree,
   policies,
   products,
+  initialCachedProducts = [],
+  serverSyncedProductIds = null,
   paymentMethods,
   delivery,
   ads,
@@ -910,39 +914,78 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     }
   };
 
+  const unsyncedLocalProducts = useMemo(() => {
+    if (serverSyncedProductIds === null) return [];
+    const serverSet = new Set(serverSyncedProductIds);
+    const pendingState = readPendingAdminSync();
+    const cachedList = readCachedProducts() || [];
+    const pendingUpserts = Object.values(pendingState.productUpserts).map((u) => u.product);
+    const allLocalCandidates = recoverAllKnownProducts([
+      draftProducts,
+      products,
+      cachedList,
+      initialCachedProducts,
+      pendingUpserts,
+    ]);
+    return allLocalCandidates.filter(
+      (p) =>
+        !explicitDeletedSetRef.current.has(p.id) &&
+        !(p.id in pendingState.productDeletes) &&
+        (!serverSet.has(p.id) || Boolean(pendingState.productUpserts[p.id]))
+    );
+  }, [serverSyncedProductIds, draftProducts, products, initialCachedProducts, explicitDeletedProductIds]);
+
   const handleRecoverFromCacheAndPending = async () => {
     if (isRecoveringProducts) return;
     setIsRecoveringProducts(true);
     try {
       const cachedList = readCachedProducts() || [];
-      const pendingUpserts = Object.values(readPendingAdminSync().productUpserts).map(
+      const pendingSync = readPendingAdminSync();
+      const pendingUpserts = Object.values(pendingSync.productUpserts).map(
         (u) => u.product
       );
       const recovered = recoverAllKnownProducts([
         products,
         draftProducts,
         cachedList,
+        initialCachedProducts,
         pendingUpserts,
-      ]).filter((p) => !explicitDeletedSetRef.current.has(p.id));
+      ]).filter(
+        (p) =>
+          !explicitDeletedSetRef.current.has(p.id) &&
+          !(p.id in pendingSync.productDeletes)
+      );
 
       const draftIdSet = new Set(draftProducts.map((p) => p.id));
       const newlyRecoveredCount = recovered.filter((p) => !draftIdSet.has(p.id)).length;
-      const liveIdSet = new Set(products.map((p) => p.id));
+      const serverIdSet = new Set(
+        serverSyncedProductIds ?? products.map((p) => p.id)
+      );
       const pendingIdSet = new Set(pendingUpserts.map((p) => p.id));
 
       setDraftProducts(recovered);
 
-      // Sync any item missing from live Firestore or present in pending queue
+      // Sync any item missing from live Firestore server or present in pending queue
       let syncedMissingCount = 0;
+      let failedCount = 0;
       for (let i = 0; i < recovered.length; i++) {
         const item = recovered[i];
-        if (!liveIdSet.has(item.id) || pendingIdSet.has(item.id)) {
-          await onUpsertSingleProduct(item, item.sortOrder ?? i);
-          syncedMissingCount += 1;
+        if (!serverIdSet.has(item.id) || pendingIdSet.has(item.id)) {
+          try {
+            await onUpsertSingleProduct(item, item.sortOrder ?? i);
+            syncedMissingCount += 1;
+          } catch {
+            failedCount += 1;
+          }
         }
       }
 
-      if (newlyRecoveredCount > 0 || syncedMissingCount > 0) {
+      if (failedCount > 0) {
+        setIsDirty(true);
+        onNotify(
+          `${syncedMissingCount}টি সিংক হয়েছে, ${failedCount}টি পণ্যে সমস্যা হয়েছে — অনুগ্রহ করে সেগুলো এডিট করে ছবি পুনরায় সেভ করুন`
+        );
+      } else if (newlyRecoveredCount > 0 || syncedMissingCount > 0) {
         onNotify(
           `রিকভারি সম্পন্ন: মোট ${recovered.length}টি প্রোডাক্ট উদ্ধার ও Firebase-এ সিংক হয়েছে!`
         );
@@ -2233,6 +2276,31 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {/* Unsynced Local Cache / Pending Queue Alert Banner */}
+                {unsyncedLocalProducts.length > 0 && (
+                  <div className="bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 p-3.5 rounded-2xl flex flex-wrap items-center justify-between gap-2.5">
+                    <div className="flex items-start gap-2 text-xs text-rose-900 dark:text-rose-200">
+                      <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                      <span>
+                        সতর্কতা: লোকাল ক্যাশে <strong>{unsyncedLocalProducts.length}টি প্রোডাক্ট</strong> পাওয়া গেছে যা এখনো Firebase সার্ভারে (Incognito ভিজিটরদের জন্য) সংরক্ষিত হয়নি।
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isRecoveringProducts}
+                      onClick={handleRecoverFromCacheAndPending}
+                      className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                    >
+                      {isRecoveringProducts ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      )}
+                      <span>এখনই Firebase-এ সেভ করুন</span>
+                    </button>
+                  </div>
+                )}
 
                 {/* Category OFF Warning Banner */}
                 {productVisibilityInfo.hiddenCount > 0 && (
