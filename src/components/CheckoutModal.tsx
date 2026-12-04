@@ -319,10 +319,15 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     setIsUploadingShot(true);
     setErrorMsg('');
     try {
-      const dataUrl = await compressImageToDataUrl(file, 900, 0.78);
+      let dataUrl: string;
+      try {
+        dataUrl = await compressImageToDataUrl(file, 900, 0.78, 220000);
+      } catch {
+        dataUrl = await compressImageToDataUrl(file, 640, 0.6, 220000);
+      }
       setPaymentScreenshot(dataUrl);
     } catch {
-      setErrorMsg('স্ক্রিনশট আপলোড করতে সমস্যা হয়েছে, আবার চেষ্টা করুন।');
+      setErrorMsg('স্ক্রিনশট আপলোড করতে সমস্যা হয়েছে, আবার চেষ্টা করুন (বা স্ক্রিনশট ছাড়াই অর্ডার করতে পারেন)।');
     } finally {
       setIsUploadingShot(false);
       e.target.value = '';
@@ -404,13 +409,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         const trxValidation = validateTransactionId(transactionId, []);
         if (!trxValidation.valid) {
           setErrorMsg(trxValidation.error || 'সঠিক TrxID দিন।');
-          return { valid: false };
-        }
-
-        if (!paymentScreenshot) {
-          setErrorMsg(
-            'অনলাইন পেমেন্ট ভেরিফিকেশনের জন্য পেমেন্টের স্ক্রিনশট আপলোড করা বাধ্যতামূলক।'
-          );
           return { valid: false };
         }
       }
@@ -556,13 +554,46 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       onOrderComplete(newOrder);
       setCompletedOrder(newOrder);
     } catch (err: unknown) {
-      if (err instanceof Error && err.message === 'DUPLICATE_TRX_ID') {
+      console.error('Order submit failed:', err);
+      const rawMessage = err instanceof Error ? err.message : String(err || '');
+      let parsedErrorText = rawMessage;
+      try {
+        const parsed = JSON.parse(rawMessage) as { error?: string };
+        if (parsed && typeof parsed.error === 'string') {
+          parsedErrorText = parsed.error;
+        }
+      } catch {
+        // non-JSON error message
+      }
+      const lower = parsedErrorText.toLowerCase();
+
+      if (rawMessage === 'DUPLICATE_TRX_ID') {
         setErrorMsg(
           'এই TrxID / রেফারেন্সটি ইতিমধ্যে ব্যবহৃত হয়েছে। অনুগ্রহ করে নতুন পেমেন্টের TrxID দিন।'
         );
+      } else if (lower.includes('permission') || lower.includes('permission_denied')) {
+        setErrorMsg(
+          'অর্ডার ডেটা ভেরিফিকেশনে অনুমতির সমস্যা হয়েছে। অনুগ্রহ করে সব তথ্য সঠিকভাবে পূরণ করে আবার চেষ্টা করুন।'
+        );
+      } else if (
+        lower.includes('resource-exhausted') ||
+        lower.includes('exceeds') ||
+        lower.includes('সাইজ')
+      ) {
+        setErrorMsg(
+          'স্ক্রিনশট বা ছবির সাইজ বেশি হওয়ায় অর্ডার পাঠানো যায়নি। অনুগ্রহ করে ছোট স্ক্রিনশট দিন অথবা স্ক্রিনশট ছাড়াই চেষ্টা করুন।'
+        );
+      } else if (lower.includes('offline') || lower.includes('unavailable') || lower.includes('network')) {
+        setErrorMsg(
+          'ইন্টারনেট বা সার্ভার সংযোগ পাওয়া যাচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।'
+        );
+      } else if (lower.includes('quota')) {
+        setErrorMsg(
+          'দৈনিক ডাটাবেজ লিমিট পূর্ণ হয়েছে। অনুগ্রহ করে অ্যাডমিনের সাথে যোগাযোগ করুন।'
+        );
       } else {
         setErrorMsg(
-          'অর্ডার সাবমিট করতে সমস্যা হয়েছে। ইন্টারনেট সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।'
+          `অর্ডার সাবমিট করতে সমস্যা হয়েছে (${parsedErrorText.slice(0, 120) || 'অজানা এরর'})। অনুগ্রহ করে আবার চেষ্টা করুন।`
         );
       }
     } finally {
@@ -1480,10 +1511,10 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                           </div>
                         </div>
 
-                        {/* Mandatory Payment Screenshot Upload */}
+                        {/* Optional Payment Screenshot Upload */}
                         <div className="space-y-2">
                           <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
-                            পেমেন্ট স্ক্রিনশট আপলোড * (বাধ্যতামূলক)
+                            পেমেন্ট স্ক্রিনশট আপলোড (ঐচ্ছিক)
                           </label>
 
                           {paymentScreenshot ? (

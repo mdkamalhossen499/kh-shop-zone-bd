@@ -2,7 +2,7 @@
   "entities": {
     "StoreConfig": {
       "title": "StoreConfig",
-      "description": "Public storefront configuration including branding, categories, delivery rules, payment methods, and ad slots.",
+      "description": "Legacy combined storefront configuration document (`main`) including branding, categories, delivery rules, payment methods, and ad slots.",
       "type": "object",
       "properties": {
         "settings": { "type": "object", "description": "Shop branding, hero banner, support, welcome popup, and WhatsApp settings" },
@@ -16,6 +16,53 @@
         "updatedByEmail": { "type": "string", "maxLength": 160, "description": "Email of authorized admin who updated config" }
       },
       "required": ["settings", "categories", "paymentMethods", "delivery", "ads", "updatedAt"]
+    },
+    "StoreConfigSettings": {
+      "title": "StoreConfigSettings",
+      "description": "Modular storefront general settings and ad slot configuration (`storeConfig/settings`).",
+      "type": "object",
+      "properties": {
+        "settings": { "type": "object", "description": "Shop branding, hero banner, support, welcome popup, and WhatsApp settings" },
+        "ads": { "type": "object", "description": "Mid-grid and bottom advertisement slot configurations" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedByEmail": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["settings", "ads", "updatedAt"]
+    },
+    "StoreConfigCategories": {
+      "title": "StoreConfigCategories",
+      "description": "Modular storefront category and subcategory hierarchy (`storeConfig/categories`).",
+      "type": "object",
+      "properties": {
+        "categories": { "type": "array", "description": "Active product main category names" },
+        "categoryTree": { "type": "array", "description": "Hierarchical main categories with enabled toggles and subcategories" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedByEmail": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["categories", "categoryTree", "updatedAt"]
+    },
+    "StoreConfigPolicies": {
+      "title": "StoreConfigPolicies",
+      "description": "Modular storefront editable policy pages (`storeConfig/policies`).",
+      "type": "object",
+      "properties": {
+        "policies": { "type": "array", "description": "Editable policy pages with English titles and Bengali rich-text HTML content" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedByEmail": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["policies", "updatedAt"]
+    },
+    "StoreConfigPayments": {
+      "title": "StoreConfigPayments",
+      "description": "Modular storefront payment methods and delivery configuration (`storeConfig/payments`).",
+      "type": "object",
+      "properties": {
+        "paymentMethods": { "type": "array", "description": "Enabled payment gateways and instructions" },
+        "delivery": { "type": "object", "description": "Delivery charges, zones, COD/advance rules, and size templates" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedByEmail": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["paymentMethods", "delivery", "updatedAt"]
     },
     "Product": {
       "title": "Product",
@@ -135,7 +182,7 @@
   "firestore": {
     "/storeConfig/{configId}": {
       "schema": { "$ref": "#/entities/StoreConfig" },
-      "description": "Public storefront configuration document (`main`)."
+      "description": "Public storefront configuration documents (`settings`, `categories`, `policies`, `payments`, and legacy `main`)."
     },
     "/products/{productId}": {
       "schema": { "$ref": "#/entities/Product" },

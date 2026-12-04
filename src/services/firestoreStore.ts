@@ -48,6 +48,7 @@ import {
   sanitizeExternalHttpUrl,
 } from '../utils/crypto';
 import { sanitizePolicyHtml } from '../utils/sanitizeHtml';
+import { uploadImageAssetIfAvailable } from './storageUpload';
 
 export interface StoreConfigDoc {
   settings: ShopSettings;
@@ -62,6 +63,8 @@ export interface StoreConfigDoc {
   };
   updatedAtMs?: number;
 }
+
+export type StoreSectionKey = 'settings' | 'categories' | 'policies' | 'payments';
 
 export interface OrderSummaryRecord {
   id: string;
@@ -88,9 +91,6 @@ export interface ParcelStatsDoc {
   }>;
 }
 
-const STORE_CONFIG_CACHE_KEY = 'kh_public_store_config_cache_v1';
-const PRODUCTS_CACHE_KEY = 'kh_public_products_cache_v1';
-const PENDING_ADMIN_SYNC_KEY = 'kh_pending_admin_sync_v1';
 export const COVER_IMAGE_TOKEN = '__COVER__';
 
 export interface AdminSaveSnapshot {
@@ -98,22 +98,6 @@ export interface AdminSaveSnapshot {
   config?: StoreConfigDoc;
   products?: Product[];
   orders?: Order[];
-}
-
-export interface PendingAdminSyncState {
-  config?: {
-    data: StoreConfigDoc;
-    updatedAtMs: number;
-  };
-  productUpserts: Record<
-    string,
-    {
-      product: Product;
-      sortOrder?: number;
-      updatedAtMs: number;
-    }
-  >;
-  productDeletes: Record<string, number>;
 }
 
 const LEGACY_GENERIC_CATEGORY_NAMES = new Set([
@@ -191,18 +175,13 @@ export function normalizeCategoryTree(
       .slice(0, 60);
   }
 
-  // Upgrade existing stores smoothly to the 8-category structure while keeping any custom non-legacy categories
   const base = cloneDefaultCategoryTree();
   if (Array.isArray(legacyCategories)) {
     const existingNames = new Set(base.map((c) => c.name));
     legacyCategories.forEach((item, idx) => {
       if (typeof item !== 'string') return;
       const name = item.trim().slice(0, 100);
-      if (
-        name &&
-        !existingNames.has(name) &&
-        !LEGACY_GENERIC_CATEGORY_NAMES.has(name)
-      ) {
+      if (name && !existingNames.has(name) && !LEGACY_GENERIC_CATEGORY_NAMES.has(name)) {
         existingNames.add(name);
         base.push({
           id: `cat-custom-${idx + 1}`,
@@ -250,9 +229,7 @@ export function normalizePolicies(rawPolicies: unknown): PolicyPageConfig[] {
   });
 }
 
-export function normalizePaymentMethods(
-  rawMethods: unknown
-): PaymentMethodConfig[] {
+export function normalizePaymentMethods(rawMethods: unknown): PaymentMethodConfig[] {
   if (!Array.isArray(rawMethods) || rawMethods.length === 0) {
     return DEFAULT_PAYMENT_METHODS.map((pm) => ({ ...pm }));
   }
@@ -305,397 +282,6 @@ export function normalizePaymentMethods(
   });
 }
 
-interface StoreConfigCacheEnvelope {
-  version: 2;
-  cachedAt: number;
-  config: StoreConfigDoc;
-}
-
-interface ProductsCacheEnvelope {
-  version: 2;
-  cachedAt: number;
-  products: Product[];
-}
-
-function normalizeStoreConfigShape(raw: Partial<StoreConfigDoc>): StoreConfigDoc {
-  const categoryTree = normalizeCategoryTree(raw.categoryTree, raw.categories);
-  const policies = normalizePolicies(raw.policies);
-  return {
-    settings: mergeSettingsWithDefaults(raw.settings),
-    categories: deriveEnabledCategoryNames(categoryTree),
-    categoryTree,
-    policies,
-    paymentMethods: normalizePaymentMethods(raw.paymentMethods),
-    delivery: { ...DEFAULT_DELIVERY_CONFIG, ...(raw.delivery || {}) },
-    ads: {
-      mid_grid: { ...DEFAULT_ADS.mid_grid, ...(raw.ads?.mid_grid || {}) },
-      bottom: { ...DEFAULT_ADS.bottom, ...(raw.ads?.bottom || {}) },
-    },
-    updatedAtMs: typeof raw.updatedAtMs === 'number' ? raw.updatedAtMs : undefined,
-  };
-}
-
-export function readCachedStoreConfigMeta(): { config: StoreConfigDoc; cachedAt: number } | null {
-  if (typeof window === 'undefined' || !window.localStorage) return null;
-  try {
-    const raw = window.localStorage.getItem(STORE_CONFIG_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<StoreConfigCacheEnvelope> & Partial<StoreConfigDoc>;
-    if (parsed && parsed.version === 2 && parsed.config && parsed.config.settings) {
-      const config = normalizeStoreConfigShape(parsed.config);
-      if (typeof config.settings.shopName !== 'string') return null;
-      const cachedAt =
-        typeof parsed.cachedAt === 'number'
-          ? parsed.cachedAt
-          : config.updatedAtMs || 0;
-      return { config, cachedAt };
-    }
-    if (!parsed || !parsed.settings || typeof parsed.settings.shopName !== 'string') {
-      return null;
-    }
-    const config = normalizeStoreConfigShape(parsed);
-    return { config, cachedAt: config.updatedAtMs || 0 };
-  } catch {
-    return null;
-  }
-}
-
-export function readCachedStoreConfig(): StoreConfigDoc | null {
-  return readCachedStoreConfigMeta()?.config ?? null;
-}
-
-export function writeCachedStoreConfig(data: StoreConfigDoc | null, cachedAt = Date.now()): void {
-  if (typeof window === 'undefined' || !window.localStorage) return;
-  try {
-    if (!data) {
-      window.localStorage.removeItem(STORE_CONFIG_CACHE_KEY);
-      return;
-    }
-    const envelope: StoreConfigCacheEnvelope = {
-      version: 2,
-      cachedAt: Math.max(cachedAt, data.updatedAtMs || 0),
-      config: data,
-    };
-    window.localStorage.setItem(STORE_CONFIG_CACHE_KEY, JSON.stringify(envelope));
-  } catch {
-    // Ignore storage quota or private mode errors silently
-  }
-}
-
-function deduplicateProductsForStorage(products: Product[]): Product[] {
-  return products.map((p) => {
-    const cover = (p.image || '').trim();
-    if (!Array.isArray(p.variants) || p.variants.length === 0) {
-      return p;
-    }
-    return {
-      ...p,
-      variants: p.variants.map((v) => ({
-        ...v,
-        image: cover && v.image === cover ? COVER_IMAGE_TOKEN : v.image,
-      })),
-    };
-  });
-}
-
-function hydrateCachedProductsList(rawList: Product[]): Product[] {
-  return rawList.map((p, idx) => {
-    const cover = (p.image || '').trim();
-    const variants = Array.isArray(p.variants)
-      ? normalizeProductVariants(p.variants, cover)
-      : undefined;
-    return {
-      ...p,
-      image: cover || variants?.[0]?.image || '',
-      variants,
-      sortOrder: typeof p.sortOrder === 'number' ? p.sortOrder : idx,
-      updatedAtMs: typeof p.updatedAtMs === 'number' ? p.updatedAtMs : undefined,
-    };
-  });
-}
-
-export function readCachedProductsMeta(): { products: Product[]; cachedAt: number } | null {
-  if (typeof window === 'undefined' || !window.localStorage) return null;
-  try {
-    const raw = window.localStorage.getItem(PRODUCTS_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<ProductsCacheEnvelope> | Product[];
-    if (Array.isArray(parsed)) {
-      return {
-        products: hydrateCachedProductsList(parsed),
-        cachedAt: 0,
-      };
-    }
-    if (parsed && parsed.version === 2 && Array.isArray(parsed.products)) {
-      const list = hydrateCachedProductsList(parsed.products);
-      const maxItemTs = list.reduce((mx, p) => Math.max(mx, p.updatedAtMs || 0), 0);
-      return {
-        products: list,
-        cachedAt: typeof parsed.cachedAt === 'number' ? parsed.cachedAt : maxItemTs,
-      };
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-export function readCachedProducts(): Product[] | null {
-  return readCachedProductsMeta()?.products ?? null;
-}
-
-export function writeCachedProducts(products: Product[], cachedAt = Date.now()): void {
-  if (typeof window === 'undefined' || !window.localStorage) return;
-  const deduped = deduplicateProductsForStorage(products);
-  const maxItemTs = deduped.reduce((mx, p) => Math.max(mx, p.updatedAtMs || 0), 0);
-  const effectiveTs = Math.max(cachedAt, maxItemTs);
-
-  const tryPersist = (list: Product[]): boolean => {
-    const envelope: ProductsCacheEnvelope = {
-      version: 2,
-      cachedAt: effectiveTs,
-      products: list,
-    };
-    window.localStorage.setItem(PRODUCTS_CACHE_KEY, JSON.stringify(envelope));
-    return true;
-  };
-
-  try {
-    tryPersist(deduped);
-  } catch {
-    // Tier 1 fallback: ALWAYS preserve every product & every cover p.image for 0ms homepage cards; strip extra inline variant data URLs
-    try {
-      const coversPreserved = deduped.map((p) => ({
-        ...p,
-        variants: Array.isArray(p.variants)
-          ? p.variants.map((v) => ({
-              ...v,
-              image: v.image?.startsWith('data:') ? '' : v.image,
-            }))
-          : undefined,
-      }));
-      tryPersist(coversPreserved);
-    } catch {
-      // Tier 2 fallback: preserve ALL product records (zero dropped products!) & cover images within a ~3.4MB quota budget
-      try {
-        let usedChars = 0;
-        const COVER_CHAR_BUDGET = 3400000;
-        const budgeted = deduped.map((p) => {
-          const img = p.image || '';
-          const isData = img.startsWith('data:');
-          let keptCover = img;
-          if (isData) {
-            if (usedChars + img.length <= COVER_CHAR_BUDGET) {
-              usedChars += img.length;
-            } else {
-              keptCover = '';
-            }
-          }
-          return {
-            ...p,
-            image: keptCover,
-            variants: Array.isArray(p.variants)
-              ? p.variants.map((v) => ({
-                  ...v,
-                  image: v.image?.startsWith('data:') ? '' : v.image,
-                }))
-              : undefined,
-          };
-        });
-        tryPersist(budgeted);
-      } catch {
-        // Ignore storage quota or private mode errors silently
-      }
-    }
-  }
-}
-
-function emptyPendingAdminSync(): PendingAdminSyncState {
-  return {
-    productUpserts: {},
-    productDeletes: {},
-  };
-}
-
-export function readPendingAdminSync(): PendingAdminSyncState {
-  if (typeof window === 'undefined' || !window.localStorage) {
-    return emptyPendingAdminSync();
-  }
-  try {
-    const raw = window.localStorage.getItem(PENDING_ADMIN_SYNC_KEY);
-    if (!raw) return emptyPendingAdminSync();
-    const parsed = JSON.parse(raw) as Partial<PendingAdminSyncState>;
-    return {
-      config: parsed.config && parsed.config.data ? parsed.config : undefined,
-      productUpserts:
-        parsed.productUpserts && typeof parsed.productUpserts === 'object'
-          ? parsed.productUpserts
-          : {},
-      productDeletes:
-        parsed.productDeletes && typeof parsed.productDeletes === 'object'
-          ? parsed.productDeletes
-          : {},
-    };
-  } catch {
-    return emptyPendingAdminSync();
-  }
-}
-
-function writePendingAdminSync(state: PendingAdminSyncState): void {
-  if (typeof window === 'undefined' || !window.localStorage) return;
-  const hasAnything =
-    Boolean(state.config) ||
-    Object.keys(state.productUpserts).length > 0 ||
-    Object.keys(state.productDeletes).length > 0;
-  try {
-    if (!hasAnything) {
-      window.localStorage.removeItem(PENDING_ADMIN_SYNC_KEY);
-      return;
-    }
-    window.localStorage.setItem(PENDING_ADMIN_SYNC_KEY, JSON.stringify(state));
-  } catch {
-    // If quota is tight, strip duplicate cover images inside pendingUpserts first
-    try {
-      const compactUpserts: PendingAdminSyncState['productUpserts'] = {};
-      for (const [id, entry] of Object.entries(state.productUpserts)) {
-        const [deduped] = deduplicateProductsForStorage([entry.product]);
-        compactUpserts[id] = { ...entry, product: deduped };
-      }
-      window.localStorage.setItem(
-        PENDING_ADMIN_SYNC_KEY,
-        JSON.stringify({ ...state, productUpserts: compactUpserts })
-      );
-    } catch {
-      // Ignore storage quota errors
-    }
-  }
-}
-
-export function recordPendingStoreConfig(config: StoreConfigDoc, updatedAtMs = Date.now()): void {
-  const prev = readPendingAdminSync();
-  writePendingAdminSync({
-    ...prev,
-    config: { data: { ...config, updatedAtMs }, updatedAtMs },
-  });
-}
-
-export function clearPendingStoreConfig(): void {
-  const prev = readPendingAdminSync();
-  if (!prev.config) return;
-  writePendingAdminSync({
-    ...prev,
-    config: undefined,
-  });
-}
-
-export function recordPendingProductUpsert(
-  product: Product,
-  sortOrder?: number,
-  updatedAtMs = Date.now()
-): void {
-  const prev = readPendingAdminSync();
-  const nextDeletes = { ...prev.productDeletes };
-  delete nextDeletes[product.id];
-  writePendingAdminSync({
-    ...prev,
-    productDeletes: nextDeletes,
-    productUpserts: {
-      ...prev.productUpserts,
-      [product.id]: {
-        product: { ...product, sortOrder: sortOrder ?? product.sortOrder, updatedAtMs },
-        sortOrder: sortOrder ?? product.sortOrder,
-        updatedAtMs,
-      },
-    },
-  });
-}
-
-export function clearPendingProductUpsert(productId: string): void {
-  const prev = readPendingAdminSync();
-  if (!prev.productUpserts[productId]) return;
-  const nextUpserts = { ...prev.productUpserts };
-  delete nextUpserts[productId];
-  writePendingAdminSync({
-    ...prev,
-    productUpserts: nextUpserts,
-  });
-}
-
-export function recordPendingProductDelete(productId: string, deletedAtMs = Date.now()): void {
-  const prev = readPendingAdminSync();
-  const nextUpserts = { ...prev.productUpserts };
-  delete nextUpserts[productId];
-  writePendingAdminSync({
-    ...prev,
-    productUpserts: nextUpserts,
-    productDeletes: {
-      ...prev.productDeletes,
-      [productId]: deletedAtMs,
-    },
-  });
-}
-
-export function clearPendingProductDelete(productId: string): void {
-  const prev = readPendingAdminSync();
-  if (!(productId in prev.productDeletes)) return;
-  const nextDeletes = { ...prev.productDeletes };
-  delete nextDeletes[productId];
-  writePendingAdminSync({
-    ...prev,
-    productDeletes: nextDeletes,
-  });
-}
-
-export function clearAllPendingAdminSync(): void {
-  writePendingAdminSync(emptyPendingAdminSync());
-}
-
-export function mergeProductsWithPending(
-  remoteProducts: Product[],
-  pending: PendingAdminSyncState
-): Product[] {
-  const byId = new Map<string, Product>();
-  remoteProducts.forEach((p, idx) => {
-    const normalizedSort = typeof p.sortOrder === 'number' ? p.sortOrder : idx;
-    const deletedAt = pending.productDeletes[p.id];
-    if (typeof deletedAt === 'number' && deletedAt >= (p.updatedAtMs || 0)) {
-      return;
-    }
-    byId.set(p.id, { ...p, sortOrder: normalizedSort });
-  });
-
-  for (const [id, entry] of Object.entries(pending.productUpserts)) {
-    const existing = byId.get(id);
-    const localVariants = normalizeProductVariants(entry.product.variants, entry.product.image);
-    const hydratedLocal: Product = {
-      ...entry.product,
-      image: entry.product.image || localVariants[0]?.image || '',
-      variants: localVariants,
-      sortOrder: entry.sortOrder ?? entry.product.sortOrder ?? existing?.sortOrder ?? 0,
-      updatedAtMs: entry.updatedAtMs,
-    };
-    if (!existing || entry.updatedAtMs >= (existing.updatedAtMs || 0)) {
-      // Preserve intact remote image/variants if pending entry came from stripped storage
-      if (existing && !hydratedLocal.image && existing.image) {
-        hydratedLocal.image = existing.image;
-      }
-      if (
-        existing &&
-        (!hydratedLocal.variants || hydratedLocal.variants.length === 0) &&
-        existing.variants &&
-        existing.variants.length > 0
-      ) {
-        hydratedLocal.variants = existing.variants;
-      }
-      byId.set(id, hydratedLocal);
-    }
-  }
-
-  return Array.from(byId.values()).sort(
-    (a, b) => (a.sortOrder ?? 9999) - (b.sortOrder ?? 9999)
-  );
-}
-
 export function recoverAllKnownProducts(sources: Product[][]): Product[] {
   const byId = new Map<string, Product>();
   const scoreProductRichness = (p: Product) => {
@@ -730,7 +316,10 @@ export function recoverAllKnownProducts(sources: Product[][]): Product[] {
               ? candidate.variants
               : existing.variants,
         });
-      } else if (candTs === existTs && scoreProductRichness(candidate) > scoreProductRichness(existing)) {
+      } else if (
+        candTs === existTs &&
+        scoreProductRichness(candidate) > scoreProductRichness(existing)
+      ) {
         byId.set(candidate.id, candidate);
       }
     });
@@ -738,51 +327,6 @@ export function recoverAllKnownProducts(sources: Product[][]): Product[] {
 
   return Array.from(byId.values()).sort(
     (a, b) => (a.sortOrder ?? 9999) - (b.sortOrder ?? 9999)
-  );
-}
-
-let pendingConfigIdleHandle: number | null = null;
-let pendingProductsIdleHandle: number | null = null;
-
-function scheduleIdleWork(task: () => void, prevHandle: number | null): number {
-  if (typeof window === 'undefined') {
-    task();
-    return 0;
-  }
-  const win = window as Window & {
-    requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
-    cancelIdleCallback?: (id: number) => void;
-  };
-  if (prevHandle !== null) {
-    if (win.cancelIdleCallback) {
-      win.cancelIdleCallback(prevHandle);
-    } else {
-      window.clearTimeout(prevHandle);
-    }
-  }
-  if (win.requestIdleCallback) {
-    return win.requestIdleCallback(task, { timeout: 600 });
-  }
-  return window.setTimeout(task, 120);
-}
-
-export function writeCachedStoreConfigIdle(data: StoreConfigDoc | null): void {
-  pendingConfigIdleHandle = scheduleIdleWork(
-    () => {
-      pendingConfigIdleHandle = null;
-      writeCachedStoreConfig(data);
-    },
-    pendingConfigIdleHandle
-  );
-}
-
-export function writeCachedProductsIdle(products: Product[]): void {
-  pendingProductsIdleHandle = scheduleIdleWork(
-    () => {
-      pendingProductsIdleHandle = null;
-      writeCachedProducts(products);
-    },
-    pendingProductsIdleHandle
   );
 }
 
@@ -833,7 +377,7 @@ export function areProductListsEqual(a: Product[], b: Product[]): boolean {
   return true;
 }
 
-function areSettingsEqual(a: ShopSettings, b: ShopSettings): boolean {
+export function areSettingsEqual(a: ShopSettings, b: ShopSettings): boolean {
   if (a === b) return true;
   return (
     a.shopName === b.shopName &&
@@ -859,7 +403,7 @@ function areSettingsEqual(a: ShopSettings, b: ShopSettings): boolean {
   );
 }
 
-function areCategoryTreesEqual(a: CategoryConfig[], b: CategoryConfig[]): boolean {
+export function areCategoryTreesEqual(a: CategoryConfig[], b: CategoryConfig[]): boolean {
   if (a === b) return true;
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
@@ -876,7 +420,7 @@ function areCategoryTreesEqual(a: CategoryConfig[], b: CategoryConfig[]): boolea
   return true;
 }
 
-function arePoliciesEqual(a: PolicyPageConfig[], b: PolicyPageConfig[]): boolean {
+export function arePoliciesEqual(a: PolicyPageConfig[], b: PolicyPageConfig[]): boolean {
   if (a === b) return true;
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
@@ -892,7 +436,7 @@ function arePoliciesEqual(a: PolicyPageConfig[], b: PolicyPageConfig[]): boolean
   return true;
 }
 
-function arePaymentMethodsEqual(a: PaymentMethodConfig[], b: PaymentMethodConfig[]): boolean {
+export function arePaymentMethodsEqual(a: PaymentMethodConfig[], b: PaymentMethodConfig[]): boolean {
   if (a === b) return true;
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
@@ -917,7 +461,7 @@ function arePaymentMethodsEqual(a: PaymentMethodConfig[], b: PaymentMethodConfig
   return true;
 }
 
-function areDeliveryConfigsEqual(a: DeliveryConfig, b: DeliveryConfig): boolean {
+export function areDeliveryConfigsEqual(a: DeliveryConfig, b: DeliveryConfig): boolean {
   if (a === b) return true;
   return (
     a.insideDhakaCharge === b.insideDhakaCharge &&
@@ -950,7 +494,7 @@ function areAdSlotsEqual(a: AdSlotConfig, b: AdSlotConfig): boolean {
   );
 }
 
-function areAdsEqual(
+export function areAdsEqual(
   a: { mid_grid: AdSlotConfig; bottom: AdSlotConfig },
   b: { mid_grid: AdSlotConfig; bottom: AdSlotConfig }
 ): boolean {
@@ -1047,51 +591,136 @@ function extractUpdatedAtMs(rawUpdatedAt: unknown): number {
   return 0;
 }
 
-export async function prefetchPublicStoreConfigViaRest(): Promise<
-  (StoreConfigDoc & { existsInDb: boolean; fromCache?: boolean }) | null
-> {
+const MODULAR_STORE_DOC_IDS = ['main', 'settings', 'categories', 'policies', 'payments'] as const;
+type StoreDocId = (typeof MODULAR_STORE_DOC_IDS)[number];
+
+interface RawStoreDocSnapshot {
+  exists: boolean;
+  data: Record<string, unknown> | null;
+  updatedAtMs: number;
+}
+
+function mergeModularStoreDocSnapshots(
+  snaps: Record<StoreDocId, RawStoreDocSnapshot>
+): StoreConfigDoc & { existsInDb: boolean; fromCache: boolean } {
+  const mainDoc = snaps.main.exists ? snaps.main.data : null;
+  const settingsDoc = snaps.settings.exists ? snaps.settings.data : null;
+  const categoriesDoc = snaps.categories.exists ? snaps.categories.data : null;
+  const policiesDoc = snaps.policies.exists ? snaps.policies.data : null;
+  const paymentsDoc = snaps.payments.exists ? snaps.payments.data : null;
+
+  const existsInDb =
+    snaps.main.exists ||
+    snaps.settings.exists ||
+    snaps.categories.exists ||
+    snaps.policies.exists ||
+    snaps.payments.exists;
+
+  if (!existsInDb) {
+    return {
+      existsInDb: false,
+      fromCache: false,
+      updatedAtMs: 0,
+      settings: DEFAULT_SHOP_SETTINGS,
+      categories: DEFAULT_CATEGORIES,
+      categoryTree: cloneDefaultCategoryTree(),
+      policies: cloneDefaultPolicies(),
+      paymentMethods: DEFAULT_PAYMENT_METHODS,
+      delivery: DEFAULT_DELIVERY_CONFIG,
+      ads: DEFAULT_ADS,
+    };
+  }
+
+  // Pick each section cleanly from its dedicated modular document first, falling back to legacy `storeConfig/main`
+  const settingsSource =
+    (settingsDoc?.settings as Partial<ShopSettings> | undefined) ??
+    (mainDoc?.settings as Partial<ShopSettings> | undefined);
+  const adsSource =
+    (settingsDoc?.ads as Partial<StoreConfigDoc['ads']> | undefined) ??
+    (mainDoc?.ads as Partial<StoreConfigDoc['ads']> | undefined);
+
+  const rawCategoryTree =
+    categoriesDoc?.categoryTree !== undefined ? categoriesDoc.categoryTree : mainDoc?.categoryTree;
+  const rawLegacyCats =
+    categoriesDoc?.categories !== undefined ? categoriesDoc.categories : mainDoc?.categories;
+  const categoryTree = normalizeCategoryTree(rawCategoryTree, rawLegacyCats);
+
+  const rawPolicies =
+    policiesDoc?.policies !== undefined ? policiesDoc.policies : mainDoc?.policies;
+  const policies = normalizePolicies(rawPolicies);
+
+  const rawPayments =
+    paymentsDoc?.paymentMethods !== undefined
+      ? paymentsDoc.paymentMethods
+      : mainDoc?.paymentMethods;
+  const rawDelivery =
+    (paymentsDoc?.delivery as Partial<DeliveryConfig> | undefined) ??
+    (mainDoc?.delivery as Partial<DeliveryConfig> | undefined);
+
+  const maxUpdatedAtMs = Math.max(
+    snaps.main.updatedAtMs,
+    snaps.settings.updatedAtMs,
+    snaps.categories.updatedAtMs,
+    snaps.policies.updatedAtMs,
+    snaps.payments.updatedAtMs
+  );
+
+  return {
+    existsInDb: true,
+    fromCache: false,
+    updatedAtMs: maxUpdatedAtMs,
+    settings: mergeSettingsWithDefaults(settingsSource),
+    categories: deriveEnabledCategoryNames(categoryTree),
+    categoryTree,
+    policies,
+    paymentMethods: normalizePaymentMethods(rawPayments),
+    delivery: { ...DEFAULT_DELIVERY_CONFIG, ...(rawDelivery || {}) },
+    ads: {
+      mid_grid: { ...DEFAULT_ADS.mid_grid, ...(adsSource?.mid_grid || {}) },
+      bottom: { ...DEFAULT_ADS.bottom, ...(adsSource?.bottom || {}) },
+    },
+  };
+}
+
+async function fetchStoreDocViaRest(docId: StoreDocId): Promise<RawStoreDocSnapshot | null> {
   try {
-    const url = `${getFirestoreRestBaseUrl()}/storeConfig/main?key=${encodeURIComponent(
+    const url = `${getFirestoreRestBaseUrl()}/storeConfig/${docId}?key=${encodeURIComponent(
       firebaseConfig.apiKey
     )}`;
     const res = await fetch(url, { cache: 'no-store' });
     if (res.status === 404) {
-      const defaultTree = cloneDefaultCategoryTree();
-      return {
-        existsInDb: false,
-        fromCache: false,
-        settings: DEFAULT_SHOP_SETTINGS,
-        categories: DEFAULT_CATEGORIES,
-        categoryTree: defaultTree,
-        policies: cloneDefaultPolicies(),
-        paymentMethods: DEFAULT_PAYMENT_METHODS,
-        delivery: DEFAULT_DELIVERY_CONFIG,
-        ads: DEFAULT_ADS,
-        updatedAtMs: 0,
-      };
+      return { exists: false, data: null, updatedAtMs: 0 };
     }
     if (!res.ok) return null;
     const json = (await res.json()) as { fields?: Record<string, FirestoreRestValue> };
-    const raw = decodeRestFields(json.fields) as Partial<StoreConfigDoc> & {
-      updatedAt?: unknown;
-    };
-    const categoryTree = normalizeCategoryTree(raw.categoryTree, raw.categories);
-    const policies = normalizePolicies(raw.policies);
+    const decoded = decodeRestFields(json.fields);
     return {
-      existsInDb: true,
-      fromCache: false,
-      updatedAtMs: extractUpdatedAtMs(raw.updatedAt),
-      settings: mergeSettingsWithDefaults(raw.settings),
-      categories: deriveEnabledCategoryNames(categoryTree),
-      categoryTree,
-      policies,
-      paymentMethods: normalizePaymentMethods(raw.paymentMethods),
-      delivery: { ...DEFAULT_DELIVERY_CONFIG, ...(raw.delivery || {}) },
-      ads: {
-        mid_grid: { ...DEFAULT_ADS.mid_grid, ...(raw.ads?.mid_grid || {}) },
-        bottom: { ...DEFAULT_ADS.bottom, ...(raw.ads?.bottom || {}) },
-      },
+      exists: true,
+      data: decoded,
+      updatedAtMs: extractUpdatedAtMs(decoded.updatedAt),
     };
+  } catch {
+    return null;
+  }
+}
+
+export async function prefetchPublicStoreConfigViaRest(): Promise<
+  (StoreConfigDoc & { existsInDb: boolean; fromCache?: boolean }) | null
+> {
+  try {
+    const results = await Promise.all(MODULAR_STORE_DOC_IDS.map((id) => fetchStoreDocViaRest(id)));
+    const mainRes = results[0];
+    if (!mainRes) return null;
+
+    const snaps: Record<StoreDocId, RawStoreDocSnapshot> = {
+      main: mainRes,
+      settings: results[1] ?? { exists: false, data: null, updatedAtMs: 0 },
+      categories: results[2] ?? { exists: false, data: null, updatedAtMs: 0 },
+      policies: results[3] ?? { exists: false, data: null, updatedAtMs: 0 },
+      payments: results[4] ?? { exists: false, data: null, updatedAtMs: 0 },
+    };
+
+    return mergeModularStoreDocSnapshots(snaps);
   } catch {
     return null;
   }
@@ -1141,7 +770,10 @@ export async function prefetchProductsViaRest(): Promise<Product[] | null> {
         id: d.id || docId,
         name: d.name,
         category: d.category || 'অন্যান্য',
-        subcategory: typeof d.subcategory === 'string' && d.subcategory.trim() ? d.subcategory.trim() : undefined,
+        subcategory:
+          typeof d.subcategory === 'string' && d.subcategory.trim()
+            ? d.subcategory.trim()
+            : undefined,
         price: Number(d.price) || 0,
         oldPrice: typeof d.oldPrice === 'number' ? d.oldPrice : undefined,
         image: coverImage,
@@ -1165,40 +797,32 @@ export async function fetchStoreConfigFromServerSdk(): Promise<
   (StoreConfigDoc & { existsInDb: boolean; fromCache: boolean }) | null
 > {
   try {
-    const snap = await getDocFromServer(doc(db, 'storeConfig', 'main'));
-    if (!snap.exists()) {
-      const defaultTree = cloneDefaultCategoryTree();
+    const snapsArr = await Promise.all(
+      MODULAR_STORE_DOC_IDS.map((id) =>
+        getDocFromServer(doc(db, 'storeConfig', id)).catch(() => null)
+      )
+    );
+    const toRaw = (snap: Awaited<ReturnType<typeof getDocFromServer>> | null): RawStoreDocSnapshot => {
+      if (!snap || !snap.exists()) {
+        return { exists: false, data: null, updatedAtMs: 0 };
+      }
+      const data = snap.data() as Record<string, unknown>;
       return {
-        existsInDb: false,
-        fromCache: false,
-        updatedAtMs: 0,
-        settings: DEFAULT_SHOP_SETTINGS,
-        categories: DEFAULT_CATEGORIES,
-        categoryTree: defaultTree,
-        policies: cloneDefaultPolicies(),
-        paymentMethods: DEFAULT_PAYMENT_METHODS,
-        delivery: DEFAULT_DELIVERY_CONFIG,
-        ads: DEFAULT_ADS,
+        exists: true,
+        data,
+        updatedAtMs: extractUpdatedAtMs(data.updatedAt),
       };
-    }
-    const raw = snap.data() as Partial<StoreConfigDoc> & { updatedAt?: unknown };
-    const categoryTree = normalizeCategoryTree(raw.categoryTree, raw.categories);
-    const policies = normalizePolicies(raw.policies);
-    return {
-      existsInDb: true,
-      fromCache: false,
-      updatedAtMs: extractUpdatedAtMs(raw.updatedAt),
-      settings: mergeSettingsWithDefaults(raw.settings),
-      categories: deriveEnabledCategoryNames(categoryTree),
-      categoryTree,
-      policies,
-      paymentMethods: normalizePaymentMethods(raw.paymentMethods),
-      delivery: { ...DEFAULT_DELIVERY_CONFIG, ...(raw.delivery || {}) },
-      ads: {
-        mid_grid: { ...DEFAULT_ADS.mid_grid, ...(raw.ads?.mid_grid || {}) },
-        bottom: { ...DEFAULT_ADS.bottom, ...(raw.ads?.bottom || {}) },
-      },
     };
+
+    const snaps: Record<StoreDocId, RawStoreDocSnapshot> = {
+      main: toRaw(snapsArr[0]),
+      settings: toRaw(snapsArr[1]),
+      categories: toRaw(snapsArr[2]),
+      policies: toRaw(snapsArr[3]),
+      payments: toRaw(snapsArr[4]),
+    };
+
+    return mergeModularStoreDocSnapshots(snaps);
   } catch {
     return null;
   }
@@ -1260,7 +884,9 @@ export async function hashNormalizedPhone(rawPhone: string): Promise<string> {
     h2 ^= input.charCodeAt(i) + i;
     h2 = Math.imul(h2, 0x01000193);
   }
-  return ((h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0')).repeat(4).slice(0, 64);
+  return ((h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0'))
+    .repeat(4)
+    .slice(0, 64);
 }
 
 function normalizeProductVariants(raw: unknown, coverImage?: string): ProductVariant[] {
@@ -1288,9 +914,10 @@ function cleanProductForFirestore(product: Product, sortOrder: number) {
   const expandedVariants = normalizeProductVariants(product.variants, product.image);
   const safeImage = (product.image || '').trim() || expandedVariants[0]?.image || '';
   if (safeImage.length > 595000) {
-    throw new Error('পণ্যের ছবির সাইজ বা URL নির্ধারিত সীমার চেয়ে বড়। অনুগ্রহ করে ছবিটি পুনরায় আপলোড করুন।');
+    throw new Error(
+      'পণ্যের ছবির সাইজ বা URL নির্ধারিত সীমার চেয়ে বড়। অনুগ্রহ করে ছবিটি পুনরায় আপলোড করুন।'
+    );
   }
-  // Deduplicate any variant whose image matches the primary cover image so Firestore stores it once
   const storageVariants = expandedVariants.map((v) =>
     safeImage && v.image === safeImage ? { ...v, image: COVER_IMAGE_TOKEN } : v
   );
@@ -1314,7 +941,11 @@ function cleanProductForFirestore(product: Product, sortOrder: number) {
     sortOrder,
     updatedAt: serverTimestamp(),
   };
-  if (typeof product.oldPrice === 'number' && Number.isFinite(product.oldPrice) && product.oldPrice >= 0) {
+  if (
+    typeof product.oldPrice === 'number' &&
+    Number.isFinite(product.oldPrice) &&
+    product.oldPrice >= 0
+  ) {
     payload.oldPrice = product.oldPrice;
   }
   if (product.subcategory && product.subcategory.trim()) {
@@ -1349,7 +980,9 @@ function cleanSettingsForFirestore(settings: ShopSettings): ShopSettings {
   const safeLogo = (settings.logoUrl || '').trim();
   const safeHero = (settings.heroBannerUrl || '').trim();
   if (safeLogo.length > 350000 || safeHero.length > 350000) {
-    throw new Error('লোগো বা হিরো ব্যানারের ছবি সীমার চেয়ে বড়। অনুগ্রহ করে ছবিটি পুনরায় আপলোড করুন।');
+    throw new Error(
+      'লোগো বা হিরো ব্যানারের ছবি সীমার চেয়ে বড়। অনুগ্রহ করে ছবিটি পুনরায় আপলোড করুন।'
+    );
   }
   return {
     shopName: (settings.shopName || DEFAULT_SHOP_SETTINGS.shopName).slice(0, 120),
@@ -1385,54 +1018,56 @@ export function subscribeToPublicStoreConfig(
   onUpdate: (data: StoreConfigDoc & { existsInDb: boolean; fromCache: boolean }) => void,
   onError: (err: Error) => void
 ): Unsubscribe {
-  const path = 'storeConfig/main';
-  return onSnapshot(
-    doc(db, 'storeConfig', 'main'),
-    (snap) => {
-      const fromCache = snap.metadata.fromCache;
-      if (!snap.exists()) {
-        const defaultTree = cloneDefaultCategoryTree();
-        onUpdate({
-          existsInDb: false,
-          fromCache,
-          updatedAtMs: 0,
-          settings: DEFAULT_SHOP_SETTINGS,
-          categories: DEFAULT_CATEGORIES,
-          categoryTree: defaultTree,
-          policies: cloneDefaultPolicies(),
-          paymentMethods: DEFAULT_PAYMENT_METHODS,
-          delivery: DEFAULT_DELIVERY_CONFIG,
-          ads: DEFAULT_ADS,
-        });
-        return;
+  const snaps: Record<StoreDocId, RawStoreDocSnapshot> = {
+    main: { exists: false, data: null, updatedAtMs: 0 },
+    settings: { exists: false, data: null, updatedAtMs: 0 },
+    categories: { exists: false, data: null, updatedAtMs: 0 },
+    policies: { exists: false, data: null, updatedAtMs: 0 },
+    payments: { exists: false, data: null, updatedAtMs: 0 },
+  };
+  const settled = new Set<StoreDocId>();
+
+  const emitMergedIfReady = () => {
+    if (settled.size < MODULAR_STORE_DOC_IDS.length) return;
+    onUpdate(mergeModularStoreDocSnapshots(snaps));
+  };
+
+  const unsubs = MODULAR_STORE_DOC_IDS.map((docId) =>
+    onSnapshot(
+      doc(db, 'storeConfig', docId),
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data() as Record<string, unknown>;
+          snaps[docId] = {
+            exists: true,
+            data,
+            updatedAtMs: extractUpdatedAtMs(data.updatedAt),
+          };
+        } else {
+          snaps[docId] = { exists: false, data: null, updatedAtMs: 0 };
+        }
+        settled.add(docId);
+        emitMergedIfReady();
+      },
+      (error) => {
+        // Optional modular docs fallback smoothly if main exists; surface main error only
+        if (docId !== 'main') {
+          settled.add(docId);
+          emitMergedIfReady();
+          return;
+        }
+        try {
+          handleFirestoreError(error, OperationType.GET, `storeConfig/${docId}`);
+        } catch (e) {
+          onError(e as Error);
+        }
       }
-      const raw = snap.data() as Partial<StoreConfigDoc> & { updatedAt?: unknown };
-      const categoryTree = normalizeCategoryTree(raw.categoryTree, raw.categories);
-      const policies = normalizePolicies(raw.policies);
-      onUpdate({
-        existsInDb: true,
-        fromCache,
-        updatedAtMs: extractUpdatedAtMs(raw.updatedAt),
-        settings: mergeSettingsWithDefaults(raw.settings),
-        categories: deriveEnabledCategoryNames(categoryTree),
-        categoryTree,
-        policies,
-        paymentMethods: normalizePaymentMethods(raw.paymentMethods),
-        delivery: { ...DEFAULT_DELIVERY_CONFIG, ...(raw.delivery || {}) },
-        ads: {
-          mid_grid: { ...DEFAULT_ADS.mid_grid, ...(raw.ads?.mid_grid || {}) },
-          bottom: { ...DEFAULT_ADS.bottom, ...(raw.ads?.bottom || {}) },
-        },
-      });
-    },
-    (error) => {
-      try {
-        handleFirestoreError(error, OperationType.GET, path);
-      } catch (e) {
-        onError(e as Error);
-      }
-    }
+    )
   );
+
+  return () => {
+    unsubs.forEach((u) => u());
+  };
 }
 
 export function subscribeToProducts(
@@ -1522,8 +1157,7 @@ export function subscribeToAdminOrders(
         });
       });
       list.sort(
-        (a, b) =>
-          new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
       );
       onUpdate(list);
     },
@@ -1579,15 +1213,72 @@ async function computeParcelStatsByPhoneHash(
   return result;
 }
 
-function cleanOrderForFirestore(order: Order, phoneHash: string, preserveServerTimestamp?: unknown) {
+async function compactOrderItemsForFirestore(
+  items: Order['items']
+): Promise<Array<Record<string, unknown>>> {
+  const slice = items.slice(0, 50);
+  return Promise.all(
+    slice.map(async (item) => {
+      let compactImage = (item.image || '').trim();
+      if (compactImage.startsWith('data:image/') && !compactImage.startsWith('data:image/svg+xml')) {
+        try {
+          compactImage = await recompressDataUrlToFit(compactImage, 16000, 140);
+        } catch {
+          compactImage = '';
+        }
+      } else if (compactImage.length > 20000) {
+        compactImage = '';
+      }
+
+      const entry: Record<string, unknown> = {
+        productId: String(item.productId || 'item').slice(0, 128),
+        name: String(item.name || 'Product').trim().slice(0, 200) || 'Product',
+        price: Math.max(0, Number(item.price) || 0),
+        quantity: Math.max(1, Math.round(Number(item.quantity) || 1)),
+        image: compactImage,
+      };
+      if (item.selectedSize) {
+        entry.selectedSize = String(item.selectedSize).slice(0, 60);
+      }
+      if (item.selectedVariantId) {
+        entry.selectedVariantId = String(item.selectedVariantId).slice(0, 64);
+      }
+      if (item.selectedVariantLabel) {
+        entry.selectedVariantLabel = String(item.selectedVariantLabel).slice(0, 80);
+      }
+      return entry;
+    })
+  );
+}
+
+function cleanOrderForFirestore(
+  order: Order,
+  phoneHash: string,
+  compactItems: Array<Record<string, unknown>>,
+  preserveServerTimestamp?: unknown
+) {
+  const safeName = (order.customerName || '').trim().slice(0, 120) || 'Customer';
+  const rawPhone = (order.customerPhone || '').trim().slice(0, 30);
+  const safePhone = rawPhone.length >= 6 ? rawPhone : `${rawPhone}000000`.slice(0, 6);
+  const rawAddress = (order.customerAddress || '').trim().slice(0, 500);
+  const safeAddress = rawAddress.length >= 3 ? rawAddress : `${rawAddress || 'Bangladesh'} (BD)`;
+  const safeCreatedAt =
+    order.createdAt && order.createdAt.trim().length >= 10
+      ? order.createdAt.trim().slice(0, 64)
+      : new Date().toISOString();
+  const safeMethodName =
+    (order.paymentMethodName || 'Cash on Delivery').trim().slice(0, 120) || 'Cash on Delivery';
+  const safeSender = (order.senderNumber || '').trim().slice(0, 60) || safePhone;
+  const safeTrxId = (order.transactionId || '').trim().slice(0, 30) || 'COD';
+
   const payload: Record<string, unknown> = {
     id: order.id,
-    createdAt: order.createdAt,
+    createdAt: safeCreatedAt,
     serverCreatedAt: preserveServerTimestamp ?? serverTimestamp(),
-    customerName: order.customerName.trim().slice(0, 120),
-    customerPhone: order.customerPhone.trim().slice(0, 30),
-    customerAddress: order.customerAddress.trim().slice(0, 500),
-    deliveryZone: order.deliveryZone,
+    customerName: safeName,
+    customerPhone: safePhone,
+    customerAddress: safeAddress,
+    deliveryZone: order.deliveryZone === 'outside_dhaka' ? 'outside_dhaka' : 'inside_dhaka',
     deliveryCharge: Math.max(0, Number(order.deliveryCharge) || 0),
     subtotal: Math.max(0, Number(order.subtotal) || 0),
     total: Math.max(0, Number(order.total) || 0),
@@ -1595,31 +1286,23 @@ function cleanOrderForFirestore(order: Order, phoneHash: string, preserveServerT
     paidAmount: Math.max(0, Number(order.paidAmount) || 0),
     dueAmount: Math.max(0, Number(order.dueAmount) || 0),
     paymentMethodId: order.paymentMethodId,
-    paymentMethodName: order.paymentMethodName.slice(0, 120),
-    senderNumber: order.senderNumber.slice(0, 60),
-    transactionId: order.transactionId.slice(0, 30),
+    paymentMethodName: safeMethodName,
+    senderNumber: safeSender,
+    transactionId: safeTrxId,
     status: order.status,
     phoneHash,
-    items: order.items.slice(0, 50).map((item) => {
-      const entry: Record<string, unknown> = {
-        productId: item.productId,
-        name: item.name,
-        price: item.price,
-        quantity: item.quantity,
-        image: item.image,
-      };
-      if (item.selectedSize) entry.selectedSize = item.selectedSize;
-      if (item.selectedVariantId) entry.selectedVariantId = item.selectedVariantId;
-      if (item.selectedVariantLabel) entry.selectedVariantLabel = item.selectedVariantLabel;
-      return entry;
-    }),
+    items: compactItems,
   };
   if (order.paymentScreenshot) {
     const safeShot = order.paymentScreenshot.trim();
-    if (safeShot.length > 645000) {
-      throw new Error('পেমেন্ট স্ক্রিনশটের সাইজ নির্ধারিত সীমার চেয়ে বড়। অনুগ্রহ করে ছোট স্ক্রিনশট আপলোড করুন।');
+    if (safeShot.length > 0) {
+      if (safeShot.length > 645000) {
+        throw new Error(
+          'পেমেন্ট স্ক্রিনশটের সাইজ নির্ধারিত সীমার চেয়ে বড়। অনুগ্রহ করে ছোট স্ক্রিনশট আপলোড করুন।'
+        );
+      }
+      payload.paymentScreenshot = safeShot;
     }
-    payload.paymentScreenshot = safeShot;
   }
   return payload;
 }
@@ -1644,7 +1327,7 @@ export async function seedInitialStoreToFirestore(adminEmail: string): Promise<v
   );
 }
 
-async function compressProductImagesForSave(p: Product): Promise<Product> {
+async function prepareProductImagesForCloud(p: Product): Promise<Product> {
   const expandedVariants = normalizeProductVariants(p.variants, p.image);
   const distinctDataUrls = new Set<string>();
   const rawCoverCandidate = (p.image || '').trim() || expandedVariants[0]?.image || '';
@@ -1673,41 +1356,43 @@ async function compressProductImagesForSave(p: Product): Promise<Product> {
       : 85000;
   const targetDim = 640;
 
-  const compressedCache = new Map<string, string>();
-  const compressOnce = async (src: string, allowDropBrokenExtra: boolean): Promise<string> => {
+  const uploadedCache = new Map<string, string>();
+  const processOnce = async (src: string, allowDropBrokenExtra: boolean): Promise<string> => {
     if (!src) return '';
-    if (compressedCache.has(src)) return compressedCache.get(src) as string;
+    if (uploadedCache.has(src)) return uploadedCache.get(src) as string;
     try {
-      const out = await recompressDataUrlToFit(src, perImageBudget, targetDim);
-      compressedCache.set(src, out);
+      const out = await uploadImageAssetIfAvailable(src, 'products', {
+        maxDataUrlLength: perImageBudget,
+        maxDimension: targetDim,
+        storageMaxDimension: 1000,
+        storageMaxLength: 320000,
+        fallbackOmitOnFailure: allowDropBrokenExtra,
+      });
+      uploadedCache.set(src, out);
       return out;
     } catch (err) {
       if (allowDropBrokenExtra) {
-        compressedCache.set(src, '');
+        uploadedCache.set(src, '');
         return '';
-      }
-      if (src.length <= 595000) {
-        compressedCache.set(src, src);
-        return src;
       }
       throw err;
     }
   };
 
-  const compressedCover = await compressOnce(rawCoverCandidate, false);
-  const compressedVariantsRaw = await Promise.all(
+  const resolvedCover = await processOnce(rawCoverCandidate, false);
+  const resolvedVariantsRaw = await Promise.all(
     expandedVariants.map(async (v, idx) => ({
       ...v,
-      image: await compressOnce(v.image, idx > 0 && Boolean(compressedCover)),
+      image: await processOnce(v.image, idx > 0 && Boolean(resolvedCover)),
     }))
   );
-  const compressedVariants = compressedVariantsRaw.filter((v) => v.image.trim().length > 0);
-  const finalCover = compressedCover || compressedVariants[0]?.image || '';
+  const resolvedVariants = resolvedVariantsRaw.filter((v) => v.image.trim().length > 0);
+  const finalCover = resolvedCover || resolvedVariants[0]?.image || '';
 
   return {
     ...p,
     image: finalCover,
-    variants: compressedVariants,
+    variants: resolvedVariants,
   };
 }
 
@@ -1721,16 +1406,15 @@ export async function upsertSingleProductToFirestore(
       : typeof product.sortOrder === 'number'
       ? product.sortOrder
       : 0;
-  const compressed = await compressProductImagesForSave(product);
-  const docPayload = cleanProductForFirestore(compressed, resolvedSortOrder);
+  const prepared = await prepareProductImagesForCloud(product);
+  const docPayload = cleanProductForFirestore(prepared, resolvedSortOrder);
   try {
-    await setDoc(doc(db, 'products', compressed.id), docPayload);
+    await setDoc(doc(db, 'products', prepared.id), docPayload);
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `products/${compressed.id}`);
+    handleFirestoreError(error, OperationType.WRITE, `products/${prepared.id}`);
   }
-  clearPendingProductUpsert(compressed.id);
   return {
-    ...compressed,
+    ...prepared,
     sortOrder: resolvedSortOrder,
     updatedAtMs: Date.now(),
   };
@@ -1742,72 +1426,155 @@ export async function deleteSingleProductFromFirestore(productId: string): Promi
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `products/${productId}`);
   }
-  clearPendingProductDelete(productId);
 }
 
-export async function upsertStoreConfigToFirestore(
+export async function upsertStoreSectionsToFirestore(
+  sectionsToWrite: StoreSectionKey[],
   config: StoreConfigDoc,
   adminEmail: string
-): Promise<void> {
+): Promise<StoreConfigDoc> {
   const cleanCategoryTree = normalizeCategoryTree(config.categoryTree, config.categories);
   const derivedEnabledCategories = deriveEnabledCategoryNames(cleanCategoryTree).slice(0, 60);
   const cleanPolicies = normalizePolicies(config.policies);
   const normalizedPayments = normalizePaymentMethods(config.paymentMethods).slice(0, 10);
   const cleanDelivery: DeliveryConfig = { ...DEFAULT_DELIVERY_CONFIG, ...config.delivery };
 
-  const safeSettingsRaw: ShopSettings = {
-    ...config.settings,
-    logoUrl: await recompressDataUrlToFit(config.settings.logoUrl || '', 95000, 360),
-    heroBannerUrl: await recompressDataUrlToFit(config.settings.heroBannerUrl || '', 180000, 1100),
-  };
-  const cleanedSettings = cleanSettingsForFirestore(safeSettingsRaw);
-
-  const adsInput = {
+  let cleanedSettings = mergeSettingsWithDefaults(config.settings);
+  let safeAds = {
     mid_grid: { ...DEFAULT_ADS.mid_grid, ...(config.ads?.mid_grid || {}) },
     bottom: { ...DEFAULT_ADS.bottom, ...(config.ads?.bottom || {}) },
   };
-  const safeAds = {
-    mid_grid: {
-      ...adsInput.mid_grid,
-      imageUrl: await recompressDataUrlToFit(adsInput.mid_grid.imageUrl || '', 170000, 1100),
-    },
-    bottom: {
-      ...adsInput.bottom,
-      imageUrl: await recompressDataUrlToFit(adsInput.bottom.imageUrl || '', 170000, 1100),
-    },
-  };
+  let safePaymentMethods = normalizedPayments;
 
-  const safePaymentMethods = await Promise.all(
-    normalizedPayments.map(async (pm) => ({
-      ...pm,
-      logoUrl: await recompressDataUrlToFit(
-        pm.logoUrl || DEFAULT_PAYMENT_LOGOS[pm.id],
-        55000,
-        240
+  const writes: Array<Promise<void>> = [];
+  const safeEmail = adminEmail.slice(0, 160);
+
+  if (sectionsToWrite.includes('settings')) {
+    const safeSettingsRaw: ShopSettings = {
+      ...cleanedSettings,
+      logoUrl: await uploadImageAssetIfAvailable(cleanedSettings.logoUrl || '', 'store', {
+        maxDataUrlLength: 95000,
+        maxDimension: 360,
+        storageMaxDimension: 512,
+        storageMaxLength: 220000,
+      }),
+      heroBannerUrl: await uploadImageAssetIfAvailable(
+        cleanedSettings.heroBannerUrl || '',
+        'store',
+        {
+          maxDataUrlLength: 180000,
+          maxDimension: 1100,
+          storageMaxDimension: 1400,
+          storageMaxLength: 380000,
+        }
       ),
-    }))
-  );
+    };
+    cleanedSettings = cleanSettingsForFirestore(safeSettingsRaw);
 
-  try {
-    await setDoc(
-      doc(db, 'storeConfig', 'main'),
-      {
+    safeAds = {
+      mid_grid: {
+        ...safeAds.mid_grid,
+        imageUrl: await uploadImageAssetIfAvailable(safeAds.mid_grid.imageUrl || '', 'store', {
+          maxDataUrlLength: 170000,
+          maxDimension: 1100,
+          storageMaxDimension: 1400,
+          storageMaxLength: 380000,
+        }),
+      },
+      bottom: {
+        ...safeAds.bottom,
+        imageUrl: await uploadImageAssetIfAvailable(safeAds.bottom.imageUrl || '', 'store', {
+          maxDataUrlLength: 170000,
+          maxDimension: 1100,
+          storageMaxDimension: 1400,
+          storageMaxLength: 380000,
+        }),
+      },
+    };
+
+    writes.push(
+      setDoc(doc(db, 'storeConfig', 'settings'), {
         settings: cleanedSettings,
-        categories: derivedEnabledCategories,
-        categoryTree: cleanCategoryTree,
-        policies: cleanPolicies,
-        paymentMethods: safePaymentMethods,
-        delivery: cleanDelivery,
         ads: safeAds,
         updatedAt: serverTimestamp(),
-        updatedByEmail: adminEmail.slice(0, 160),
-      },
-      { merge: true }
+        updatedByEmail: safeEmail,
+      }).catch((error) => handleFirestoreError(error, OperationType.WRITE, 'storeConfig/settings'))
     );
-    clearPendingStoreConfig();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, 'storeConfig/main');
+  } else {
+    cleanedSettings = cleanSettingsForFirestore(cleanedSettings);
   }
+
+  if (sectionsToWrite.includes('categories')) {
+    writes.push(
+      setDoc(doc(db, 'storeConfig', 'categories'), {
+        categories: derivedEnabledCategories,
+        categoryTree: cleanCategoryTree,
+        updatedAt: serverTimestamp(),
+        updatedByEmail: safeEmail,
+      }).catch((error) =>
+        handleFirestoreError(error, OperationType.WRITE, 'storeConfig/categories')
+      )
+    );
+  }
+
+  if (sectionsToWrite.includes('policies')) {
+    writes.push(
+      setDoc(doc(db, 'storeConfig', 'policies'), {
+        policies: cleanPolicies,
+        updatedAt: serverTimestamp(),
+        updatedByEmail: safeEmail,
+      }).catch((error) => handleFirestoreError(error, OperationType.WRITE, 'storeConfig/policies'))
+    );
+  }
+
+  if (sectionsToWrite.includes('payments')) {
+    safePaymentMethods = await Promise.all(
+      normalizedPayments.map(async (pm) => ({
+        ...pm,
+        logoUrl: await uploadImageAssetIfAvailable(pm.logoUrl || DEFAULT_PAYMENT_LOGOS[pm.id], 'store', {
+          maxDataUrlLength: 55000,
+          maxDimension: 240,
+          storageMaxDimension: 320,
+          storageMaxLength: 120000,
+        }),
+      }))
+    );
+
+    writes.push(
+      setDoc(doc(db, 'storeConfig', 'payments'), {
+        paymentMethods: safePaymentMethods,
+        delivery: cleanDelivery,
+        updatedAt: serverTimestamp(),
+        updatedByEmail: safeEmail,
+      }).catch((error) => handleFirestoreError(error, OperationType.WRITE, 'storeConfig/payments'))
+    );
+  }
+
+  if (writes.length > 0) {
+    await Promise.all(writes);
+  }
+
+  return {
+    settings: cleanedSettings,
+    categories: derivedEnabledCategories,
+    categoryTree: cleanCategoryTree,
+    policies: cleanPolicies,
+    paymentMethods: safePaymentMethods,
+    delivery: cleanDelivery,
+    ads: safeAds,
+    updatedAtMs: Date.now(),
+  };
+}
+
+export async function upsertStoreConfigToFirestore(
+  config: StoreConfigDoc,
+  adminEmail: string
+): Promise<StoreConfigDoc> {
+  return upsertStoreSectionsToFirestore(
+    ['settings', 'categories', 'policies', 'payments'],
+    config,
+    adminEmail
+  );
 }
 
 async function runWithConcurrency<T>(
@@ -1921,110 +1688,62 @@ export async function saveAllAdminChangesToFirestore(
   const cleanPolicies = normalizePolicies(payload.policies);
   const normalizedPayments = normalizePaymentMethods(payload.paymentMethods).slice(0, 10);
   const cleanDelivery: DeliveryConfig = { ...DEFAULT_DELIVERY_CONFIG, ...payload.delivery };
-
-  // Recompress settings images only if needed (recompressDataUrlToFit is O(1) when already <= budget)
-  const settingsChanged = !prevConfig || !areSettingsEqual(prevConfig.settings, payload.settings);
-  const safeSettingsRaw: ShopSettings = settingsChanged
-    ? {
-        ...payload.settings,
-        logoUrl: await recompressDataUrlToFit(payload.settings.logoUrl || '', 95000, 360),
-        heroBannerUrl: await recompressDataUrlToFit(payload.settings.heroBannerUrl || '', 180000, 1100),
-      }
-    : prevConfig.settings;
-  const cleanedSettings = cleanSettingsForFirestore(safeSettingsRaw);
-
   const adsInput = {
     mid_grid: { ...DEFAULT_ADS.mid_grid, ...(payload.ads?.mid_grid || {}) },
     bottom: { ...DEFAULT_ADS.bottom, ...(payload.ads?.bottom || {}) },
   };
-  const adsChanged = !prevConfig || !areAdsEqual(prevConfig.ads, adsInput);
-  const safeAds = adsChanged
-    ? {
-        mid_grid: {
-          ...adsInput.mid_grid,
-          imageUrl: await recompressDataUrlToFit(adsInput.mid_grid.imageUrl || '', 170000, 1100),
-        },
-        bottom: {
-          ...adsInput.bottom,
-          imageUrl: await recompressDataUrlToFit(adsInput.bottom.imageUrl || '', 170000, 1100),
-        },
-      }
-    : prevConfig.ads;
+  const settingsInput = mergeSettingsWithDefaults(payload.settings);
 
-  const paymentsChanged =
-    !prevConfig || !arePaymentMethodsEqual(prevConfig.paymentMethods, normalizedPayments);
-  const safePaymentMethods = paymentsChanged
-    ? await Promise.all(
-        normalizedPayments.map(async (pm) => ({
-          ...pm,
-          logoUrl: await recompressDataUrlToFit(
-            pm.logoUrl || DEFAULT_PAYMENT_LOGOS[pm.id],
-            55000,
-            240
-          ),
-        }))
-      )
-    : prevConfig.paymentMethods;
+  // 1. Write ONLY the changed modular storeConfig documents (`settings`, `categories`, `policies`, `payments`)
+  const sectionsToUpdate: StoreSectionKey[] = [];
+  if (
+    !prevConfig ||
+    !areSettingsEqual(prevConfig.settings, settingsInput) ||
+    !areAdsEqual(prevConfig.ads, adsInput)
+  ) {
+    sectionsToUpdate.push('settings');
+  }
+  if (
+    !prevConfig ||
+    !areCategoryTreesEqual(prevConfig.categoryTree, cleanCategoryTree) ||
+    !areStringArraysEqual(prevConfig.categories, derivedEnabledCategories)
+  ) {
+    sectionsToUpdate.push('categories');
+  }
+  if (!prevConfig || !arePoliciesEqual(prevConfig.policies, cleanPolicies)) {
+    sectionsToUpdate.push('policies');
+  }
+  if (
+    !prevConfig ||
+    !arePaymentMethodsEqual(prevConfig.paymentMethods, normalizedPayments) ||
+    !areDeliveryConfigsEqual(prevConfig.delivery, cleanDelivery)
+  ) {
+    sectionsToUpdate.push('payments');
+  }
 
-  // 1. Update storeConfig/main cleanly via setDoc / merge
-  try {
-    if (!prevConfig) {
-      await setDoc(doc(db, 'storeConfig', 'main'), {
-        settings: cleanedSettings,
+  if (sectionsToUpdate.length > 0) {
+    await upsertStoreSectionsToFirestore(
+      sectionsToUpdate,
+      {
+        settings: settingsInput,
         categories: derivedEnabledCategories,
         categoryTree: cleanCategoryTree,
         policies: cleanPolicies,
-        paymentMethods: safePaymentMethods,
+        paymentMethods: normalizedPayments,
         delivery: cleanDelivery,
-        ads: safeAds,
-        updatedAt: serverTimestamp(),
-        updatedByEmail: adminEmail.slice(0, 160),
-      });
-    } else {
-      const configPatch: Record<string, unknown> = {};
-      if (!areSettingsEqual(prevConfig.settings, cleanedSettings)) {
-        configPatch.settings = cleanedSettings;
-      }
-      if (
-        !areCategoryTreesEqual(prevConfig.categoryTree, cleanCategoryTree) ||
-        !areStringArraysEqual(prevConfig.categories, derivedEnabledCategories)
-      ) {
-        configPatch.categories = derivedEnabledCategories;
-        configPatch.categoryTree = cleanCategoryTree;
-      }
-      if (!arePoliciesEqual(prevConfig.policies, cleanPolicies)) {
-        configPatch.policies = cleanPolicies;
-      }
-      if (!arePaymentMethodsEqual(prevConfig.paymentMethods, safePaymentMethods)) {
-        configPatch.paymentMethods = safePaymentMethods;
-      }
-      if (!areDeliveryConfigsEqual(prevConfig.delivery, cleanDelivery)) {
-        configPatch.delivery = cleanDelivery;
-      }
-      if (!areAdsEqual(prevConfig.ads, safeAds)) {
-        configPatch.ads = safeAds;
-      }
-
-      if (Object.keys(configPatch).length > 0) {
-        configPatch.updatedAt = serverTimestamp();
-        configPatch.updatedByEmail = adminEmail.slice(0, 160);
-        await setDoc(doc(db, 'storeConfig', 'main'), configPatch, { merge: true });
-      }
-    }
-    clearPendingStoreConfig();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, 'storeConfig/main');
+        ads: adsInput,
+      },
+      adminEmail
+    );
   }
 
-  // 2. Per-product independent Firestore documents (NEVER bundle 20+ large products into one batch)
-  const pendingState = readPendingAdminSync();
+  // 2. Per-product independent Firestore documents
   const changedProducts: Array<{ product: Product; idx: number }> = [];
   const sortOrderOnlyUpdates: Array<{ product: Product; sortOrder: number }> = [];
 
   payload.products.forEach((product, idx) => {
     const prevEntry = prevProductMap.get(product.id);
-    const hasPendingLocalUpsert = Boolean(pendingState.productUpserts[product.id]);
-    if (!prevEntry || hasPendingLocalUpsert || !areProductsEqual(prevEntry.product, product)) {
+    if (!prevEntry || !areProductsEqual(prevEntry.product, product)) {
       changedProducts.push({ product, idx });
     } else if (prevEntry.index !== idx) {
       sortOrderOnlyUpdates.push({ product, sortOrder: idx });
@@ -2057,14 +1776,10 @@ export async function saveAllAdminChangesToFirestore(
     }
   }
 
-  // Only delete products explicitly marked for deletion by Admin (never implicit deletes!)
   const nextProductIdSet = new Set(payload.products.map((p) => p.id));
-  const idsToDelete = Array.from(
-    new Set([
-      ...explicitDeletedProductIds,
-      ...Object.keys(pendingState.productDeletes),
-    ])
-  ).filter((id) => !nextProductIdSet.has(id));
+  const idsToDelete = Array.from(new Set(explicitDeletedProductIds)).filter(
+    (id) => !nextProductIdSet.has(id)
+  );
 
   if (idsToDelete.length > 0) {
     await runWithConcurrency(idsToDelete, 4, async (oldId) => {
@@ -2084,18 +1799,17 @@ export async function saveAllAdminChangesToFirestore(
     if (!prev) {
       affectedPhones.add(order.customerPhone);
       const phoneHash = await hashNormalizedPhone(order.customerPhone);
+      const compactItems = await compactOrderItemsForFirestore(order.items);
+      const cleanOrder = cleanOrderForFirestore(order, phoneHash, compactItems);
       smallOps.push((batch) => {
-        batch.set(
-          doc(db, 'orders', order.id),
-          cleanOrderForFirestore(order, phoneHash)
-        );
+        batch.set(doc(db, 'orders', order.id), cleanOrder);
         batch.set(doc(db, 'orderSummaries', order.id), {
           id: order.id,
-          createdAt: order.createdAt,
+          createdAt: cleanOrder.createdAt,
           serverCreatedAt: serverTimestamp(),
           status: order.status,
           total: Math.max(0, Number(order.total) || 0),
-          paymentMethodName: order.paymentMethodName.slice(0, 120),
+          paymentMethodName: cleanOrder.paymentMethodName,
           phoneHash,
         });
       });
@@ -2168,99 +1882,144 @@ export async function checkTransactionIdDuplicateFirestore(rawTrxId: string): Pr
   const cleaned = rawTrxId.trim().toUpperCase();
   if (!/^[A-Z0-9]{8,15}$/.test(cleaned)) return false;
   try {
-    const snap = await getDoc(doc(db, 'usedTrxIds', cleaned));
+    const snap = await getDocFromServer(doc(db, 'usedTrxIds', cleaned));
     return snap.exists();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, `usedTrxIds/${cleaned}`);
+  } catch {
+    try {
+      const fallbackSnap = await getDoc(doc(db, 'usedTrxIds', cleaned));
+      return fallbackSnap.exists();
+    } catch {
+      return false;
+    }
   }
 }
 
+async function updateParcelStatsAfterOrder(
+  phoneHash: string,
+  summaryEntry: {
+    id: string;
+    status: OrderStatus;
+    total: number;
+    paymentMethodName: string;
+    createdAt: string;
+  }
+): Promise<void> {
+  const statsRef = doc(db, 'parcelStats', phoneHash);
+  await runTransaction(db, async (tx) => {
+    const statsSnap = await tx.get(statsRef);
+    if (!statsSnap.exists()) {
+      tx.set(statsRef, {
+        phoneHash,
+        totalOrders: 1,
+        deliveredCount: 0,
+        returnedCount: 0,
+        cancelledCount: 0,
+        inProgressCount: 1,
+        recentOrders: [summaryEntry],
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const prev = statsSnap.data() as Partial<ParcelStatsDoc>;
+      const prevRecent = Array.isArray(prev.recentOrders) ? prev.recentOrders : [];
+      const prevTotal = Math.max(0, Math.trunc(Number(prev.totalOrders) || 0));
+      const prevInProgress = Math.max(0, Math.trunc(Number(prev.inProgressCount) || 0));
+      tx.update(statsRef, {
+        totalOrders: prevTotal + 1,
+        inProgressCount: prevInProgress + 1,
+        recentOrders: [summaryEntry, ...prevRecent].slice(0, 15),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  });
+}
+
 export async function submitCheckoutOrderToFirestore(order: Order): Promise<void> {
-  const safeOrder: Order = order.paymentScreenshot
-    ? {
-        ...order,
-        paymentScreenshot: await recompressDataUrlToFit(
-          order.paymentScreenshot,
-          420000,
-          900
-        ),
-      }
-    : order;
+  // 1. Compress / upload receipt image (if present) and compact cart item thumbnails cleanly
+  let processedScreenshot: string | undefined = undefined;
+  if (order.paymentScreenshot && order.paymentScreenshot.trim()) {
+    processedScreenshot = await uploadImageAssetIfAvailable(order.paymentScreenshot, 'orders', {
+      maxDataUrlLength: 220000,
+      maxDimension: 900,
+      storageMaxDimension: 1200,
+      storageMaxLength: 420000,
+      fallbackOmitOnFailure: false,
+    });
+  }
+
+  const safeOrder: Order = {
+    ...order,
+    paymentScreenshot: processedScreenshot,
+  };
+
+  const compactItems = await compactOrderItemsForFirestore(safeOrder.items);
   const phoneHash = await hashNormalizedPhone(safeOrder.customerPhone);
-  const cleanedTrx = safeOrder.transactionId.trim().toUpperCase();
+  const cleanOrder = cleanOrderForFirestore(safeOrder, phoneHash, compactItems);
+  const cleanedTrx = String(cleanOrder.transactionId || '').trim().toUpperCase();
   const hasOnlineTrx = cleanedTrx !== 'COD' && /^[A-Z0-9]{8,15}$/.test(cleanedTrx);
 
-  try {
-    await runTransaction(db, async (tx) => {
-      const statsRef = doc(db, 'parcelStats', phoneHash);
-      const statsSnap = await tx.get(statsRef);
-
-      let trxSnapExists = false;
-      const trxRef = hasOnlineTrx ? doc(db, 'usedTrxIds', cleanedTrx) : null;
-      if (trxRef) {
-        const trxSnap = await tx.get(trxRef);
-        trxSnapExists = trxSnap.exists();
-      }
-      if (trxSnapExists) {
-        throw new Error('DUPLICATE_TRX_ID');
-      }
-
-      const orderRef = doc(db, 'orders', safeOrder.id);
-      const summaryRef = doc(db, 'orderSummaries', safeOrder.id);
-
-      tx.set(orderRef, cleanOrderForFirestore(safeOrder, phoneHash));
-      tx.set(summaryRef, {
-        id: order.id,
-        createdAt: order.createdAt,
-        serverCreatedAt: serverTimestamp(),
-        status: 'Pending',
-        total: Math.max(0, Number(order.total) || 0),
-        paymentMethodName: order.paymentMethodName.slice(0, 120),
-        phoneHash,
-      });
-
-      const summaryEntry = {
-        id: order.id,
-        status: 'Pending' as OrderStatus,
-        total: Math.max(0, Number(order.total) || 0),
-        paymentMethodName: order.paymentMethodName.slice(0, 120),
-        createdAt: order.createdAt,
-      };
-
-      if (!statsSnap.exists()) {
-        tx.set(statsRef, {
-          phoneHash,
-          totalOrders: 1,
-          deliveredCount: 0,
-          returnedCount: 0,
-          cancelledCount: 0,
-          inProgressCount: 1,
-          recentOrders: [summaryEntry],
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        const prev = statsSnap.data() as ParcelStatsDoc;
-        const prevRecent = Array.isArray(prev.recentOrders) ? prev.recentOrders : [];
-        tx.update(statsRef, {
-          totalOrders: (prev.totalOrders || 0) + 1,
-          inProgressCount: (prev.inProgressCount || 0) + 1,
-          recentOrders: [summaryEntry, ...prevRecent].slice(0, 15),
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      if (trxRef) {
-        tx.set(trxRef, {
-          trxId: cleanedTrx,
-          usedAt: serverTimestamp(),
-        });
-      }
-    });
-  } catch (error) {
-    if (error instanceof Error && error.message === 'DUPLICATE_TRX_ID') {
-      throw error;
+  // 2. Pre-check duplicate online TrxID on live server
+  if (hasOnlineTrx) {
+    const alreadyExists = await checkTransactionIdDuplicateFirestore(cleanedTrx);
+    if (alreadyExists) {
+      throw new Error('DUPLICATE_TRX_ID');
     }
-    handleFirestoreError(error, OperationType.WRITE, `orders/${order.id}`);
+  }
+
+  // 3. Atomic commit of core order + public tracking summary + usedTrxIds via writeBatch
+  const orderRef = doc(db, 'orders', safeOrder.id);
+  const summaryRef = doc(db, 'orderSummaries', safeOrder.id);
+  const trxRef = hasOnlineTrx ? doc(db, 'usedTrxIds', cleanedTrx) : null;
+
+  const batch = writeBatch(db);
+  batch.set(orderRef, cleanOrder);
+  batch.set(summaryRef, {
+    id: safeOrder.id,
+    createdAt: cleanOrder.createdAt,
+    serverCreatedAt: serverTimestamp(),
+    status: 'Pending',
+    total: cleanOrder.total,
+    paymentMethodName: cleanOrder.paymentMethodName,
+    phoneHash,
+  });
+  if (trxRef) {
+    batch.set(trxRef, {
+      trxId: cleanedTrx,
+      usedAt: serverTimestamp(),
+    });
+  }
+
+  try {
+    await batch.commit();
+  } catch (error) {
+    // Detect atomic race on duplicate TrxID (since usedTrxIds denies update)
+    if (hasOnlineTrx) {
+      try {
+        const trxCheck = await checkTransactionIdDuplicateFirestore(cleanedTrx);
+        if (trxCheck) {
+          throw new Error('DUPLICATE_TRX_ID');
+        }
+      } catch (innerErr) {
+        if (innerErr instanceof Error && innerErr.message === 'DUPLICATE_TRX_ID') {
+          throw innerErr;
+        }
+      }
+    }
+    handleFirestoreError(error, OperationType.WRITE, `orders/${safeOrder.id}`);
+  }
+
+  // 4. Update non-PII parcelStats asynchronously/non-blocking so customer order never fails on stats lock
+  const summaryEntry = {
+    id: safeOrder.id,
+    status: 'Pending' as OrderStatus,
+    total: Number(cleanOrder.total) || 0,
+    paymentMethodName: String(cleanOrder.paymentMethodName || 'Cash on Delivery'),
+    createdAt: String(cleanOrder.createdAt),
+  };
+
+  try {
+    await updateParcelStatsAfterOrder(phoneHash, summaryEntry);
+  } catch (statsErr) {
+    console.warn('Non-blocking parcelStats update warning:', statsErr);
   }
 }
 

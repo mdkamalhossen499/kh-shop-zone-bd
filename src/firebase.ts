@@ -1,42 +1,16 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, User } from 'firebase/auth';
-import {
-  doc,
-  getDocFromServer,
-  getFirestore,
-  initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
-} from 'firebase/firestore';
+import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 /**
  * Firebase Configuration loaded from `/firebase-applet-config.json`.
- * For external static hosting (e.g., GitHub Pages with your own Firebase project),
- * update the keys (`apiKey`, `authDomain`, `projectId`, `storageBucket`,
- * `messagingSenderId`, `appId`, `firestoreDatabaseId`) in `/firebase-applet-config.json`.
  */
-const app = initializeApp(firebaseConfig);
+export const app = initializeApp(firebaseConfig);
 
-function createFirestoreInstance() {
-  try {
-    return initializeFirestore(
-      app,
-      {
-        localCache: persistentLocalCache({
-          tabManager: persistentMultipleTabManager(),
-        }),
-      },
-      firebaseConfig.firestoreDatabaseId || undefined
-    );
-  } catch {
-    return firebaseConfig.firestoreDatabaseId
-      ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
-      : getFirestore(app);
-  }
-}
-
-export const db = createFirestoreInstance();
+export const db = firebaseConfig.firestoreDatabaseId
+  ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
+  : getFirestore(app);
 
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();

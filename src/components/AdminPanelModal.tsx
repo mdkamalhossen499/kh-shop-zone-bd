@@ -37,7 +37,6 @@ import {
   FolderTree,
   FileText,
   ExternalLink,
-  RefreshCw,
   EyeOff,
 } from 'lucide-react';
 import {
@@ -73,8 +72,6 @@ import {
   normalizeCategoryTree,
   normalizePaymentMethods,
   normalizePolicies,
-  readCachedProducts,
-  readPendingAdminSync,
   recoverAllKnownProducts,
 } from '../services/firestoreStore';
 import { PaymentLogo } from './PaymentLogos';
@@ -90,8 +87,6 @@ interface AdminPanelModalProps {
   categoryTree: CategoryConfig[];
   policies: PolicyPageConfig[];
   products: Product[];
-  initialCachedProducts?: Product[];
-  serverSyncedProductIds?: string[] | null;
   paymentMethods: PaymentMethodConfig[];
   delivery: DeliveryConfig;
   ads: { mid_grid: AdSlotConfig; bottom: AdSlotConfig };
@@ -127,8 +122,6 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   categoryTree,
   policies,
   products,
-  initialCachedProducts = [],
-  serverSyncedProductIds = null,
   paymentMethods,
   delivery,
   ads,
@@ -341,8 +334,14 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       setShowUnsavedPrompt(false);
       onNotify('সব পরিবর্তন সফলভাবে Firebase-এ সংরক্ষিত হয়েছে!');
       return true;
-    } catch {
-      onNotify('লোকাল ক্যাশে সেভ আছে, তবে Firebase-এ সিংক করতে সমস্যা হয়েছে — আবার সেভ করুন');
+    } catch (err) {
+      console.error('Admin save error:', err);
+      const errMsg = err instanceof Error ? err.message : '';
+      onNotify(
+        errMsg && !errMsg.startsWith('{')
+          ? `Firebase-এ সেভ করতে সমস্যা হয়েছে: ${errMsg}`
+          : 'Firebase-এ পরিবর্তন সেভ করতে সমস্যা হয়েছে — ইন্টারনেট বা অনুমোদন যাচাই করে আবার চেষ্টা করুন'
+      );
       return false;
     } finally {
       setIsSaving(false);
@@ -886,11 +885,15 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
           ? 'প্রোডাক্ট আপডেট ও সরাসরি Firebase-এ সংরক্ষিত হয়েছে!'
           : 'নতুন প্রোডাক্ট যোগ ও সরাসরি Firebase-এ সংরক্ষিত হয়েছে!'
       );
-    } catch {
+    } catch (err) {
       dirtyProductIdsRef.current.add(targetId);
       setIsDirty(true);
+      console.error('Single product save error:', err);
+      const errMsg = err instanceof Error ? err.message : '';
       onNotify(
-        'প্রোডাক্ট লোকাল ক্যাশে সেভ হয়েছে — নেটওয়ার্ক ঠিক হলে "পরিবর্তন সেভ করুন" চাপুন'
+        errMsg && !errMsg.startsWith('{')
+          ? `প্রোডাক্ট সেভ করতে সমস্যা হয়েছে: ${errMsg}`
+          : 'প্রোডাক্ট Firebase-এ সেভ করতে সমস্যা হয়েছে — আবার চেষ্টা করুন'
       );
     } finally {
       setIsSavingProduct(false);
@@ -910,95 +913,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       onNotify('প্রোডাক্ট স্থায়ীভাবে মুছে ফেলা হয়েছে');
     } catch {
       setIsDirty(true);
-      onNotify('প্রোডাক্ট তালিকা থেকে সরানো হয়েছে — Firebase সিংক করতে "পরিবর্তন সেভ করুন" চাপুন');
-    }
-  };
-
-  const unsyncedLocalProducts = useMemo(() => {
-    if (serverSyncedProductIds === null) return [];
-    const serverSet = new Set(serverSyncedProductIds);
-    const pendingState = readPendingAdminSync();
-    const cachedList = readCachedProducts() || [];
-    const pendingUpserts = Object.values(pendingState.productUpserts).map((u) => u.product);
-    const allLocalCandidates = recoverAllKnownProducts([
-      draftProducts,
-      products,
-      cachedList,
-      initialCachedProducts,
-      pendingUpserts,
-    ]);
-    return allLocalCandidates.filter(
-      (p) =>
-        !explicitDeletedSetRef.current.has(p.id) &&
-        !(p.id in pendingState.productDeletes) &&
-        (!serverSet.has(p.id) || Boolean(pendingState.productUpserts[p.id]))
-    );
-  }, [serverSyncedProductIds, draftProducts, products, initialCachedProducts, explicitDeletedProductIds]);
-
-  const handleRecoverFromCacheAndPending = async () => {
-    if (isRecoveringProducts) return;
-    setIsRecoveringProducts(true);
-    try {
-      const cachedList = readCachedProducts() || [];
-      const pendingSync = readPendingAdminSync();
-      const pendingUpserts = Object.values(pendingSync.productUpserts).map(
-        (u) => u.product
-      );
-      const recovered = recoverAllKnownProducts([
-        products,
-        draftProducts,
-        cachedList,
-        initialCachedProducts,
-        pendingUpserts,
-      ]).filter(
-        (p) =>
-          !explicitDeletedSetRef.current.has(p.id) &&
-          !(p.id in pendingSync.productDeletes)
-      );
-
-      const draftIdSet = new Set(draftProducts.map((p) => p.id));
-      const newlyRecoveredCount = recovered.filter((p) => !draftIdSet.has(p.id)).length;
-      const serverIdSet = new Set(
-        serverSyncedProductIds ?? products.map((p) => p.id)
-      );
-      const pendingIdSet = new Set(pendingUpserts.map((p) => p.id));
-
-      setDraftProducts(recovered);
-
-      // Sync any item missing from live Firestore server or present in pending queue
-      let syncedMissingCount = 0;
-      let failedCount = 0;
-      for (let i = 0; i < recovered.length; i++) {
-        const item = recovered[i];
-        if (!serverIdSet.has(item.id) || pendingIdSet.has(item.id)) {
-          try {
-            await onUpsertSingleProduct(item, item.sortOrder ?? i);
-            syncedMissingCount += 1;
-          } catch {
-            failedCount += 1;
-          }
-        }
-      }
-
-      if (failedCount > 0) {
-        setIsDirty(true);
-        onNotify(
-          `${syncedMissingCount}টি সিংক হয়েছে, ${failedCount}টি পণ্যে সমস্যা হয়েছে — অনুগ্রহ করে সেগুলো এডিট করে ছবি পুনরায় সেভ করুন`
-        );
-      } else if (newlyRecoveredCount > 0 || syncedMissingCount > 0) {
-        onNotify(
-          `রিকভারি সম্পন্ন: মোট ${recovered.length}টি প্রোডাক্ট উদ্ধার ও Firebase-এ সিংক হয়েছে!`
-        );
-      } else {
-        onNotify(`সব ${recovered.length}টি প্রোডাক্ট ইতিমধ্যে Firebase-এ সুরক্ষিত আছে`);
-      }
-    } catch {
-      setIsDirty(true);
-      onNotify(
-        'ক্যাশ থেকে প্রোডাক্ট উদ্ধার হয়েছে — সবগুলো Firebase-এ তুলতে "পরিবর্তন সেভ করুন" চাপুন'
-      );
-    } finally {
-      setIsRecoveringProducts(false);
+      onNotify('প্রোডাক্ট মুছে ফেলা সিংক করতে সমস্যা হয়েছে — "পরিবর্তন সেভ করুন" চাপুন');
     }
   };
 
@@ -2233,13 +2148,13 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                   </button>
                 </div>
 
-                {/* JSON Backup / Restore & Cache Recovery Toolbar */}
+                {/* JSON Backup / Restore Toolbar */}
                 <div className="bg-white dark:bg-slate-900 p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2.5">
                   <div className="text-xs text-slate-600 dark:text-slate-300">
                     <span className="font-bold text-slate-900 dark:text-white">
-                      JSON ব্যাকআপ / রিস্টোর ও রিকভারি:
+                      JSON ব্যাকআপ / রিস্টোর:
                     </span>{' '}
-                    হঠাৎ ব্রাউজার বা নেটওয়ার্ক বন্ধ হলে এখান থেকে সব পণ্য উদ্ধার করুন
+                    স্টোরের সব পণ্য ও কনফিগারেশন ফাইল আকারে ব্যাকআপ বা Firebase-এ রিস্টোর করুন
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <button
@@ -2252,7 +2167,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                     </button>
                     <label className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer">
                       <Upload className="w-3.5 h-3.5" />
-                      <span>JSON রিস্টোর</span>
+                      <span>{isRecoveringProducts ? 'রিস্টোর হচ্ছে...' : 'JSON রিস্টোর'}</span>
                       <input
                         type="file"
                         accept="application/json"
@@ -2261,46 +2176,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                         onChange={handleMergeRestoreProductsJson}
                       />
                     </label>
-                    <button
-                      type="button"
-                      disabled={isRecoveringProducts}
-                      onClick={handleRecoverFromCacheAndPending}
-                      className="h-9 px-3 rounded-xl border border-teal-200 dark:border-teal-800 bg-teal-50 dark:bg-teal-950/60 hover:bg-teal-100 dark:hover:bg-teal-900/60 text-teal-800 dark:text-teal-300 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-                    >
-                      {isRecoveringProducts ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <RefreshCw className="w-3.5 h-3.5" />
-                      )}
-                      <span>ক্যাশ ও ডকুমেন্ট রিকভারি</span>
-                    </button>
                   </div>
                 </div>
-
-                {/* Unsynced Local Cache / Pending Queue Alert Banner */}
-                {unsyncedLocalProducts.length > 0 && (
-                  <div className="bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 p-3.5 rounded-2xl flex flex-wrap items-center justify-between gap-2.5">
-                    <div className="flex items-start gap-2 text-xs text-rose-900 dark:text-rose-200">
-                      <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
-                      <span>
-                        সতর্কতা: লোকাল ক্যাশে <strong>{unsyncedLocalProducts.length}টি প্রোডাক্ট</strong> পাওয়া গেছে যা এখনো Firebase সার্ভারে (Incognito ভিজিটরদের জন্য) সংরক্ষিত হয়নি।
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={isRecoveringProducts}
-                      onClick={handleRecoverFromCacheAndPending}
-                      className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-                    >
-                      {isRecoveringProducts ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <RefreshCw className="w-3.5 h-3.5" />
-                      )}
-                      <span>এখনই Firebase-এ সেভ করুন</span>
-                    </button>
-                  </div>
-                )}
 
                 {/* Category OFF Warning Banner */}
                 {productVisibilityInfo.hiddenCount > 0 && (

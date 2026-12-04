@@ -64,6 +64,68 @@ service cloud.firestore {
         && (!('updatedByEmail' in data) || (data.updatedByEmail is string && data.updatedByEmail.size() <= 160));
     }
 
+    function isValidStoreSettingsConfig(data) {
+      return data.keys().hasAll(['settings', 'ads', 'updatedAt'])
+        && data.keys().hasOnly(['settings', 'ads', 'updatedAt', 'updatedByEmail'])
+        && data.settings is map
+        && data.settings.shopName is string
+        && data.settings.shopName.size() >= 1
+        && data.settings.shopName.size() <= 120
+        && data.ads is map
+        && data.updatedAt == request.time
+        && (!('updatedByEmail' in data) || (data.updatedByEmail is string && data.updatedByEmail.size() <= 160));
+    }
+
+    function isValidStoreCategoriesConfig(data) {
+      return data.keys().hasAll(['categories', 'categoryTree', 'updatedAt'])
+        && data.keys().hasOnly(['categories', 'categoryTree', 'updatedAt', 'updatedByEmail'])
+        && data.categories is list
+        && data.categories.size() <= 60
+        && (data.categories.size() == 0 || data.categories[0] is string)
+        && data.categoryTree is list
+        && data.categoryTree.size() <= 60
+        && (data.categoryTree.size() == 0 || data.categoryTree[0] is map)
+        && data.updatedAt == request.time
+        && (!('updatedByEmail' in data) || (data.updatedByEmail is string && data.updatedByEmail.size() <= 160));
+    }
+
+    function isValidStorePoliciesConfig(data) {
+      return data.keys().hasAll(['policies', 'updatedAt'])
+        && data.keys().hasOnly(['policies', 'updatedAt', 'updatedByEmail'])
+        && data.policies is list
+        && data.policies.size() <= 10
+        && (data.policies.size() == 0 || data.policies[0] is map)
+        && data.updatedAt == request.time
+        && (!('updatedByEmail' in data) || (data.updatedByEmail is string && data.updatedByEmail.size() <= 160));
+    }
+
+    function isValidStorePaymentsConfig(data) {
+      return data.keys().hasAll(['paymentMethods', 'delivery', 'updatedAt'])
+        && data.keys().hasOnly(['paymentMethods', 'delivery', 'updatedAt', 'updatedByEmail'])
+        && data.paymentMethods is list
+        && data.paymentMethods.size() <= 10
+        && (data.paymentMethods.size() == 0 || data.paymentMethods[0] is map)
+        && data.delivery is map
+        && data.updatedAt == request.time
+        && (!('updatedByEmail' in data) || (data.updatedByEmail is string && data.updatedByEmail.size() <= 160));
+    }
+
+    function isValidStoreConfigById(data, configId) {
+      return (configId == 'main' && isValidStoreConfig(data))
+        || (configId == 'settings' && isValidStoreSettingsConfig(data))
+        || (configId == 'categories' && isValidStoreCategoriesConfig(data))
+        || (configId == 'policies' && isValidStorePoliciesConfig(data))
+        || (configId == 'payments' && isValidStorePaymentsConfig(data));
+    }
+
+    function isAllowedStoreConfigUpdate(configId) {
+      return (configId == 'main' && incoming().diff(existing()).affectedKeys().hasOnly(['settings', 'categories', 'categoryTree', 'policies', 'paymentMethods', 'delivery', 'ads', 'updatedAt', 'updatedByEmail']))
+        || (configId == 'settings' && incoming().diff(existing()).affectedKeys().hasOnly(['settings', 'ads', 'updatedAt', 'updatedByEmail']))
+        || (configId == 'categories' && incoming().diff(existing()).affectedKeys().hasOnly(['categories', 'categoryTree', 'updatedAt', 'updatedByEmail']))
+        || (configId == 'policies' && incoming().diff(existing()).affectedKeys().hasOnly(['policies', 'updatedAt', 'updatedByEmail']))
+        || (configId == 'payments' && incoming().diff(existing()).affectedKeys().hasOnly(['paymentMethods', 'delivery', 'updatedAt', 'updatedByEmail']));
+    }
+
     function isValidProduct(data, productId) {
       return data.keys().hasAll(['id', 'name', 'category', 'price', 'image', 'description', 'inStock', 'updatedAt'])
         && data.keys().hasOnly(['id', 'name', 'category', 'subcategory', 'price', 'oldPrice', 'image', 'variants', 'description', 'inStock', 'label', 'sizes', 'sortOrder', 'isPublic', 'updatedAt'])
@@ -175,16 +237,15 @@ service cloud.firestore {
       allow list, write: if false;
     }
 
-    // Public Store Configuration (`storeConfig/main`)
+    // Public Store Configuration (`storeConfig/{settings|categories|policies|payments|main}`)
     match /storeConfig/{configId} {
-      allow get: if isValidId(configId) && configId == 'main';
+      allow get: if isValidId(configId) && configId in ['main', 'settings', 'categories', 'policies', 'payments'];
       allow list: if false;
-      allow create: if isAdmin() && isValidId(configId) && configId == 'main' && isValidStoreConfig(incoming());
+      allow create: if isAdmin() && isValidId(configId) && isValidStoreConfigById(incoming(), configId);
       allow update: if isAdmin()
         && isValidId(configId)
-        && configId == 'main'
-        && isValidStoreConfig(incoming())
-        && incoming().diff(existing()).affectedKeys().hasOnly(['settings', 'categories', 'categoryTree', 'policies', 'paymentMethods', 'delivery', 'ads', 'updatedAt', 'updatedByEmail']);
+        && isValidStoreConfigById(incoming(), configId)
+        && isAllowedStoreConfigUpdate(configId);
       allow delete: if false;
     }
 

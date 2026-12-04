@@ -11,7 +11,6 @@ interface Position {
   y: number;
 }
 
-const STORAGE_KEY = 'kh_support_btn_pos_v1';
 const VIEWPORT_PADDING = 12;
 
 export const DraggableSupportButton: React.FC<DraggableSupportButtonProps> = ({
@@ -54,20 +53,8 @@ export const DraggableSupportButton: React.FC<DraggableSupportButtonProps> = ({
     };
   }, []);
 
-  // Restore saved position (if previously dragged) and keep clamped on window resize
+  // Keep dragged position clamped on window resize
   useEffect(() => {
-    try {
-      const savedRaw = window.localStorage.getItem(STORAGE_KEY);
-      if (savedRaw) {
-        const parsed = JSON.parse(savedRaw) as Partial<Position>;
-        if (typeof parsed.x === 'number' && typeof parsed.y === 'number') {
-          setPosition(clampPosition(parsed.x, parsed.y));
-        }
-      }
-    } catch {
-      // ignore storage errors
-    }
-
     const handleResize = () => {
       setPosition((prev) => (prev ? clampPosition(prev.x, prev.y) : null));
     };
@@ -126,11 +113,6 @@ export const DraggableSupportButton: React.FC<DraggableSupportButtonProps> = ({
       const dy = e.clientY - state.startY;
       const finalPos = clampPosition(state.originX + dx, state.originY + dy);
       setPosition(finalPos);
-      try {
-        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(finalPos));
-      } catch {
-        // ignore storage quota errors
-      }
       window.setTimeout(() => {
         suppressNextClickRef.current = false;
       }, 120);
